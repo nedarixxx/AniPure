@@ -62,12 +62,22 @@
       this.skipBtn = null;
       this.osdBadge = null;
       this._osdTimer = null;
-      this._overlayHideTimer = null;
+      this._controlsHideTimer = null;
+      this._skipHideTimer = null;
       this._isPointerOverControls = false;
       this._isPointerInHotspot = false;
       this._isPointerOverSkip = false;
       this._isPointerInSkipHotspot = false;
+      this._isCompact = false;
+      this._lastPointerX = null;
+      this._lastPointerY = null;
       this._moveTargets = [];
+      this._boundDocMove = null;
+      this._boundDocLeave = null;
+      this._boundWinBlur = null;
+      this._boundVisChange = null;
+      this._boundWindowMove = null;
+      this._boundWindowUp = null;
 
       if (!this.host) return;
 
@@ -114,7 +124,7 @@
             <rect x="2" y="3" width="12" height="10" rx="1.5"/>
             <line x1="8" y1="3" x2="8" y2="13"/>
           </svg>
-          <span>${I18n ? I18n.t('splitBtn', lang) : 'До / После'}</span>
+          <span class="ls-split-text">${I18n ? I18n.t('splitBtn', lang) : 'До / После'}</span>
         </button>
         <button type="button" class="anipure-pill-btn lumascale-pill-btn ls-hidden" data-act="screenshot" title="${I18n ? I18n.t('screenshotTitle', lang, { key: currentSettings.hotkeyScreenshot || 'Alt+S' }) : 'Чистый 4K/2K скриншот'}">
           <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -210,6 +220,7 @@
         this.playerActive = !this.playerActive;
         this._updatePlayerState();
         if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
+        this._reconcileAfterClick(e);
       });
 
       splitBtn.addEventListener('click', (e) => {
@@ -219,6 +230,7 @@
         if (typeof splitBtn.blur === 'function') splitBtn.blur();
         savePartialSettings({ splitScreen: !currentSettings.splitScreen });
         if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
+        this._reconcileAfterClick(e);
       });
 
       const shotBtn = this.controlsEl.querySelector('[data-act="screenshot"]');
@@ -230,6 +242,7 @@
           if (typeof shotBtn.blur === 'function') shotBtn.blur();
           this.captureScreenshot();
           if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
+          this._reconcileAfterClick(e);
         });
       }
 
@@ -246,26 +259,35 @@
           e.preventDefault();
           if (typeof this.skipBtn.blur === 'function') this.skipBtn.blur();
           this.skipOpening();
-          this.skipBtn.classList.add('ls-visible');
-          this._scheduleHideOverlay(1000);
+          if (!this._isLiveStream() && currentSettings.skipOpEnabled) {
+            this.skipBtn.classList.add('ls-visible');
+            this._scheduleHideSkip(1000);
+          }
         });
 
-        this.skipBtn.addEventListener('mouseenter', () => {
+        this.skipBtn.addEventListener('mouseenter', (e) => {
           markUserInteraction(this);
+          this._updatePointerCoords(e);
           this._isPointerOverSkip = true;
-          this._cancelHideTimer();
-          this.skipBtn.classList.add('ls-visible');
+          this._cancelSkipHideTimer();
+          if (!this._isLiveStream() && currentSettings.skipOpEnabled) {
+            this.skipBtn.classList.add('ls-visible');
+          }
         });
         this.skipBtn.addEventListener('mousemove', (e) => {
           markUserInteraction(this);
+          this._updatePointerCoords(e);
           e.stopPropagation();
           this._isPointerOverSkip = true;
-          this._cancelHideTimer();
-          this.skipBtn.classList.add('ls-visible');
+          this._cancelSkipHideTimer();
+          if (!this._isLiveStream() && currentSettings.skipOpEnabled) {
+            this.skipBtn.classList.add('ls-visible');
+          }
         });
-        this.skipBtn.addEventListener('mouseleave', () => {
+        this.skipBtn.addEventListener('mouseleave', (e) => {
+          this._updatePointerCoords(e);
           this._isPointerOverSkip = false;
-          this._checkPointerLeave();
+          this._checkSkipLeave();
         });
       }
 
@@ -287,26 +309,41 @@
         e.preventDefault();
         dragging = true;
       });
-      window.addEventListener('mousemove', (e) => {
+      this._boundWindowMove = (e) => {
         if (!dragging) return;
         updateSplitFromClientX(e.clientX);
-      });
-      window.addEventListener('mouseup', () => {
+      };
+      this._boundWindowUp = () => {
         if (!dragging) return;
         dragging = false;
         savePartialSettings({ splitPosition: currentSettings.splitPosition });
-      });
+      };
+      window.addEventListener('mousemove', this._boundWindowMove);
+      window.addEventListener('mouseup', this._boundWindowUp);
 
       // Sync canvas geometry whenever video resizes or enters fullscreen
       if (typeof ResizeObserver !== 'undefined') {
         this.resizeObserver = new ResizeObserver(() => this._syncGeometry());
         this.resizeObserver.observe(this.video);
         this.resizeObserver.observe(this.host);
+        if (this.playerRoot && this.playerRoot !== this.host) {
+          this.resizeObserver.observe(this.playerRoot);
+        }
       }
 
-      this.video.addEventListener('loadedmetadata', () => this._syncGeometry());
+      this.video.addEventListener('loadedmetadata', () => {
+        this._syncGeometry();
+        this._updateSkipAvailability();
+      });
+      this.video.addEventListener('durationchange', () => {
+        this._updateSkipAvailability();
+      });
+      this.video.addEventListener('emptied', () => {
+        this._updateSkipAvailability();
+      });
       this.video.addEventListener('play', () => {
         this._syncGeometry();
+        this._updateSkipAvailability();
         if (this.active && this.pipeline) this.pipeline.start();
       });
       this.video.addEventListener('seeked', () => {
@@ -314,86 +351,85 @@
           this.pipeline.refreshCurrentFrame();
         }
       });
+      this.video.addEventListener('enterpictureinpicture', () => {
+        this._forceHideAllOverlays();
+      });
+      this.video.addEventListener('leavepictureinpicture', () => {
+        setTimeout(() => this._syncGeometry(), 60);
+      });
       document.addEventListener('fullscreenchange', () => {
         setTimeout(() => this._syncGeometry(), 80);
       });
 
-      // Direct hover on controls: stays visible while hovering, cancels any hide timer
-      this.controlsEl.addEventListener('mouseenter', () => {
+      // Direct hover on controls: stays visible while hovering, cancels its hide timer
+      this.controlsEl.addEventListener('mouseenter', (e) => {
         markUserInteraction(this);
+        this._updatePointerCoords(e);
         this._isPointerOverControls = true;
-        this._cancelHideTimer();
+        this._cancelControlsHideTimer();
         this.controlsEl.classList.add('ls-visible');
       });
       this.controlsEl.addEventListener('mousemove', (e) => {
         e.stopPropagation();
         markUserInteraction(this);
+        this._updatePointerCoords(e);
         this._isPointerOverControls = true;
-        this._cancelHideTimer();
+        this._cancelControlsHideTimer();
         this.controlsEl.classList.add('ls-visible');
       });
-      this.controlsEl.addEventListener('mouseleave', () => {
+      this.controlsEl.addEventListener('mouseleave', (e) => {
+        this._updatePointerCoords(e);
         this._isPointerOverControls = false;
-        this._checkPointerLeave();
+        this._checkControlsLeave();
       });
 
-      // Corner trigger detection on player:
-      // When cursor hovers over the top-right area where AniPure is located, show it.
-      // While pointer is in the hotspot or over buttons, it stays visible indefinitely.
-      // When pointer leaves, it smoothly hides after exactly 1 second.
+      // Corner / miniplayer trigger detection on player:
+      // Controls and Skip button track their own hotspots and hide reliably after 1s of leaving.
       const handlePlayerMove = (e) => {
         markUserInteraction(this);
-        if (this._isPointerOverControls || this._isPointerOverSkip) {
-          this._cancelHideTimer();
-          return;
-        }
-        const root = this.playerRoot || this.host;
+        this._updatePointerCoords(e);
+        this._updateCompactMode();
+
+        const root = this._getEffectiveRoot();
         if (!root) return;
         const rect = root.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
 
-        const inCornerZone = (e.clientX >= rect.right - 240) &&
-                             (e.clientX <= rect.right + 10) &&
-                             (e.clientY >= rect.top - 10) &&
-                             (e.clientY <= rect.top + 60);
+        // Reconcile stuck hover flags when controls shrink or pointer jumped away
+        this._isPointerOverControls = this._isElementHovered(this.controlsEl);
+        this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
 
-        const inRightCenterZone = (e.clientX >= rect.right - 180) &&
-                                  (e.clientX <= rect.right + 10) &&
-                                  (e.clientY >= rect.top + rect.height * 0.30) &&
-                                  (e.clientY <= rect.top + rect.height * 0.70);
+        const { inControlsZone, inSkipZone } = this._getHotspotZones(rect, e.clientX, e.clientY);
 
-        let changed = false;
-        if (inCornerZone) {
-          this._isPointerInHotspot = true;
-          this._cancelHideTimer();
+        if (this._isPointerOverControls || inControlsZone) {
+          this._isPointerInHotspot = inControlsZone;
+          this._cancelControlsHideTimer();
           if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
-        } else {
-          if (this._isPointerInHotspot) {
-            this._isPointerInHotspot = false;
-            changed = true;
-          }
+        } else if (this._isPointerInHotspot || (this.controlsEl && this.controlsEl.classList.contains('ls-visible'))) {
+          this._isPointerInHotspot = false;
+          this._checkControlsLeave();
         }
 
-        if (currentSettings.skipOpEnabled && inRightCenterZone) {
-          this._isPointerInSkipHotspot = true;
-          this._cancelHideTimer();
+        const canSkip = currentSettings.skipOpEnabled && !this._isLiveStream();
+        if (canSkip && (this._isPointerOverSkip || inSkipZone)) {
+          this._isPointerInSkipHotspot = inSkipZone;
+          this._cancelSkipHideTimer();
           if (this.skipBtn) this.skipBtn.classList.add('ls-visible');
-        } else {
-          if (this._isPointerInSkipHotspot) {
-            this._isPointerInSkipHotspot = false;
-            changed = true;
-          }
-        }
-
-        if (changed) {
-          this._checkPointerLeave();
+        } else if (this._isPointerInSkipHotspot || (this.skipBtn && this.skipBtn.classList.contains('ls-visible'))) {
+          this._isPointerInSkipHotspot = false;
+          this._checkSkipLeave();
         }
       };
 
       const handlePlayerLeave = () => {
+        this._lastPointerX = null;
+        this._lastPointerY = null;
+        this._isPointerOverControls = false;
         this._isPointerInHotspot = false;
+        this._isPointerOverSkip = false;
         this._isPointerInSkipHotspot = false;
-        this._checkPointerLeave();
+        this._checkControlsLeave();
+        this._checkSkipLeave();
       };
 
       const targets = new Set([this.playerRoot, this.host].filter(Boolean));
@@ -404,64 +440,314 @@
         el.addEventListener('mouseleave', handlePlayerLeave, { passive: true });
       });
 
-      document.addEventListener('mouseleave', () => {
-        this._isPointerOverControls = false;
+      // Fallback document-level observer: only runs work when an overlay is visible,
+      // catching cases where playerRoot mouseleave was swallowed by site overlays or iframes.
+      this._boundDocMove = (e) => {
+        const ctrlVis = this.controlsEl && this.controlsEl.classList.contains('ls-visible');
+        const skipVis = this.skipBtn && this.skipBtn.classList.contains('ls-visible');
+        if (!ctrlVis && !skipVis) return;
+
+        this._updatePointerCoords(e);
+        const root = this._getEffectiveRoot();
+        const rect = root ? root.getBoundingClientRect() : null;
+        const inRoot = rect && e.clientX >= rect.left && e.clientX <= rect.right &&
+                       e.clientY >= rect.top && e.clientY <= rect.bottom;
+        if (!inRoot) {
+          this._isPointerOverControls = this._isElementHovered(this.controlsEl);
+          this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
+          this._isPointerInHotspot = false;
+          this._isPointerInSkipHotspot = false;
+          if (!this._isPointerOverControls) this._checkControlsLeave();
+          if (!this._isPointerOverSkip) this._checkSkipLeave();
+        }
+      };
+
+      this._boundDocLeave = () => {
+        this._forceHideAllOverlays(true);
+      };
+      this._boundWinBlur = () => {
+        this._forceHideAllOverlays(true);
+      };
+      this._boundVisChange = () => {
+        if (document.hidden) this._forceHideAllOverlays(false);
+      };
+
+      document.addEventListener('pointermove', this._boundDocMove, { passive: true });
+      document.addEventListener('mouseleave', this._boundDocLeave);
+      window.addEventListener('blur', this._boundWinBlur);
+      document.addEventListener('visibilitychange', this._boundVisChange);
+    }
+
+    _updatePointerCoords(e) {
+      if (e && typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+        if (e.clientX !== 0 || e.clientY !== 0 || e.isTrusted) {
+          this._lastPointerX = e.clientX;
+          this._lastPointerY = e.clientY;
+        }
+      }
+    }
+
+    _getEffectiveRoot() {
+      const root = this.playerRoot || this.host;
+      if (root) {
+        const r = root.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) return root;
+      }
+      return this.video || root;
+    }
+
+    _isElementHovered(el) {
+      if (!el || el.classList.contains('ls-hidden')) return false;
+      try {
+        if (!el.matches(':hover')) return false;
+      } catch (_) {
+        return false;
+      }
+      if (this._lastPointerX !== null && this._lastPointerY !== null) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          const pad = 4;
+          if (this._lastPointerX < r.left - pad || this._lastPointerX > r.right + pad ||
+              this._lastPointerY < r.top - pad || this._lastPointerY > r.bottom + pad) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    _getHotspotZones(rect, x, y) {
+      if (x === null || y === null || !rect || rect.width <= 0 || rect.height <= 0) {
+        return { inControlsZone: false, inSkipZone: false };
+      }
+      if (this._isCompact) {
+        // In miniplayer / PiP mode, controls live at top-center (leaving top-left expand & top-right close free)
+        const marginX = Math.min(48, Math.max(36, rect.width * 0.14));
+        const inControlsZone = (x >= rect.left + marginX) &&
+                               (x <= rect.right - marginX) &&
+                               (y >= rect.top - 4) &&
+                               (y <= rect.top + 48);
+        const inSkipZone = (x >= rect.right - Math.min(rect.width * 0.45, 160)) &&
+                           (x <= rect.right + 10) &&
+                           (y >= rect.bottom - 94) &&
+                           (y <= rect.bottom - 18);
+        return { inControlsZone, inSkipZone };
+      }
+      const inControlsZone = (x >= rect.right - 250) &&
+                             (x <= rect.right + 10) &&
+                             (y >= rect.top - 10) &&
+                             (y <= rect.top + 60);
+      const inSkipZone = (x >= rect.right - 180) &&
+                         (x <= rect.right + 10) &&
+                         (y >= rect.top + rect.height * 0.30) &&
+                         (y <= rect.top + rect.height * 0.70);
+      return { inControlsZone, inSkipZone };
+    }
+
+    _reconcileAfterClick(e) {
+      this._updatePointerCoords(e);
+      this._isPointerOverControls = this._isElementHovered(this.controlsEl);
+      const root = this._getEffectiveRoot();
+      if (root && this._lastPointerX !== null) {
+        const { inControlsZone } = this._getHotspotZones(root.getBoundingClientRect(), this._lastPointerX, this._lastPointerY);
+        this._isPointerInHotspot = inControlsZone;
+      } else {
         this._isPointerInHotspot = false;
-        this._isPointerOverSkip = false;
-        this._isPointerInSkipHotspot = false;
-        this._checkPointerLeave();
-      });
+      }
+      if (!this._isPointerOverControls && !this._isPointerInHotspot) {
+        this._scheduleHideControls(1000);
+      }
+    }
+
+    _forceHideAllOverlays(schedule = false) {
+      this._lastPointerX = null;
+      this._lastPointerY = null;
+      this._isPointerOverControls = false;
+      this._isPointerInHotspot = false;
+      this._isPointerOverSkip = false;
+      this._isPointerInSkipHotspot = false;
+      if (schedule) {
+        this._scheduleHideControls(1000);
+        this._scheduleHideSkip(1000);
+      } else {
+        this._cancelControlsHideTimer();
+        this._cancelSkipHideTimer();
+        if (this.controlsEl) this.controlsEl.classList.remove('ls-visible');
+        if (this.skipBtn) this.skipBtn.classList.remove('ls-visible');
+      }
+    }
+
+    _cancelControlsHideTimer() {
+      if (this._controlsHideTimer) {
+        clearTimeout(this._controlsHideTimer);
+        this._controlsHideTimer = null;
+      }
+    }
+
+    _cancelSkipHideTimer() {
+      if (this._skipHideTimer) {
+        clearTimeout(this._skipHideTimer);
+        this._skipHideTimer = null;
+      }
     }
 
     _cancelHideTimer() {
-      if (this._overlayHideTimer) {
-        clearTimeout(this._overlayHideTimer);
-        this._overlayHideTimer = null;
-      }
+      this._cancelControlsHideTimer();
+      this._cancelSkipHideTimer();
     }
 
-    _checkPointerLeave() {
-      if (this._isPointerOverControls || this._isPointerInHotspot ||
-          this._isPointerOverSkip || this._isPointerInSkipHotspot) {
-        return;
-      }
-      this._scheduleHideOverlay(1000);
+    _checkControlsLeave() {
+      if (this._isPointerOverControls || this._isPointerInHotspot) return;
+      this._scheduleHideControls(1000);
     }
 
-    _showOverlay() {
-      if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
-      if (this.skipBtn && currentSettings.skipOpEnabled) this.skipBtn.classList.add('ls-visible');
+    _checkSkipLeave() {
+      if (this._isPointerOverSkip || this._isPointerInSkipHotspot) return;
+      this._scheduleHideSkip(1000);
     }
 
-    _scheduleHideOverlay(delay = 1000) {
-      if (this._isPointerOverControls || this._isPointerInHotspot ||
-          this._isPointerOverSkip || this._isPointerInSkipHotspot) {
-        return;
-      }
-      this._cancelHideTimer();
-      this._overlayHideTimer = setTimeout(() => {
-        if (this._isPointerOverControls || this._isPointerInHotspot ||
-            this._isPointerOverSkip || this._isPointerInSkipHotspot) {
-          return;
+    _scheduleHideControls(delay = 1000) {
+      this._cancelControlsHideTimer();
+      this._controlsHideTimer = setTimeout(() => {
+        this._controlsHideTimer = null;
+        this._isPointerOverControls = this._isElementHovered(this.controlsEl);
+        if (this._lastPointerX !== null && this._lastPointerY !== null) {
+          const root = this._getEffectiveRoot();
+          if (root) {
+            this._isPointerInHotspot = this._getHotspotZones(
+              root.getBoundingClientRect(),
+              this._lastPointerX,
+              this._lastPointerY
+            ).inControlsZone;
+          }
         }
-        if (this.controlsEl && this.controlsEl.matches(':hover')) {
-          return;
-        }
-        if (this.skipBtn && this.skipBtn.matches(':hover')) {
+        if (this._isPointerOverControls || this._isPointerInHotspot) {
+          // Reschedule instead of dropping the timer so controls can never stay stuck visible
+          if (this.controlsEl && this.controlsEl.classList.contains('ls-visible')) {
+            this._scheduleHideControls(500);
+          }
           return;
         }
         if (this.controlsEl) {
           this.controlsEl.classList.remove('ls-visible');
         }
+      }, delay);
+    }
+
+    _scheduleHideSkip(delay = 1000) {
+      this._cancelSkipHideTimer();
+      this._skipHideTimer = setTimeout(() => {
+        this._skipHideTimer = null;
+        this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
+        if (this._lastPointerX !== null && this._lastPointerY !== null) {
+          const root = this._getEffectiveRoot();
+          if (root) {
+            this._isPointerInSkipHotspot = this._getHotspotZones(
+              root.getBoundingClientRect(),
+              this._lastPointerX,
+              this._lastPointerY
+            ).inSkipZone;
+          }
+        }
+        if ((this._isPointerOverSkip || this._isPointerInSkipHotspot) && !this._isLiveStream()) {
+          if (this.skipBtn && this.skipBtn.classList.contains('ls-visible')) {
+            this._scheduleHideSkip(500);
+          }
+          return;
+        }
         if (this.skipBtn) {
           this.skipBtn.classList.remove('ls-visible');
         }
-        this._overlayHideTimer = null;
       }, delay);
+    }
+
+    _isLiveStream() {
+      if (!this.video) return false;
+      const dur = this.video.duration;
+      if ((this.video.readyState >= 1 || this.video.srcObject) && !Number.isFinite(dur)) {
+        return true;
+      }
+      const root = this.playerRoot || this.host;
+      if (root && root.classList) {
+        if (root.classList.contains('vjs-live') ||
+            root.classList.contains('jw-flag-live') ||
+            root.classList.contains('plyr--is-live') ||
+            root.classList.contains('ytp-live') ||
+            root.classList.contains('is-live')) {
+          return true;
+        }
+        if (root.querySelector) {
+          if (root.querySelector('.ytp-time-display.ytp-live, [data-live="true"], [data-is-live="true"]')) {
+            return true;
+          }
+          const badge = root.querySelector('.ytp-live-badge, [data-a-target="tw-stat-live"]');
+          if (badge) {
+            const st = window.getComputedStyle(badge);
+            const r = badge.getBoundingClientRect();
+            if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+
+    _updateCompactMode() {
+      const root = this._getEffectiveRoot();
+      if (!root) return false;
+      const rect = root.getBoundingClientRect();
+      const isMiniClass = Boolean(
+        root.closest && root.closest('.ytp-miniplayer-ui, .ytp-miniplayer, [class*="miniplayer" i], [data-pip="true"]')
+      );
+      const compact = isMiniClass || (rect.width > 0 && rect.height > 0 && (rect.width <= 540 || rect.height <= 310));
+      const ultraCompact = compact && rect.width > 0 && rect.width <= 420;
+      this._isCompact = compact;
+
+      [this.controlsEl, this.skipBtn, this.hudEl, this.splitLeftLabel, this.splitRightLabel].forEach(el => {
+        if (!el) return;
+        el.classList.toggle('ls-compact', compact);
+        el.classList.toggle('ls-ultra-compact', ultraCompact);
+      });
+      return compact;
+    }
+
+    _updateSkipAvailability() {
+      if (!this.skipBtn) return;
+      const lang = I18n ? I18n.resolveLanguage(currentSettings.language) : 'ru';
+      const skipSec = currentSettings.skipDuration || 85;
+      const skipHotkey = currentSettings.hotkeySkip || 'Alt+X';
+      const skipAllowed = Boolean(currentSettings.skipOpEnabled && !this._isLiveStream());
+
+      if (this.skipBtn.classList.contains('ls-hidden') === skipAllowed) {
+        this.skipBtn.classList.toggle('ls-hidden', !skipAllowed);
+      }
+      if (!skipAllowed) {
+        this.skipBtn.classList.remove('ls-visible');
+        this._isPointerOverSkip = false;
+        this._isPointerInSkipHotspot = false;
+        this._cancelSkipHideTimer();
+      }
+      const nextTitle = I18n
+        ? I18n.t('skipBtnTitle', lang, { sec: skipSec, key: skipHotkey })
+        : `Пропустить опенинг / эндинг (${skipSec} сек) [${skipHotkey}]`;
+      if (this.skipBtn.title !== nextTitle) {
+        this.skipBtn.title = nextTitle;
+      }
+      const skipTextNode = this.skipBtn.querySelector('.ls-skip-text');
+      if (skipTextNode) {
+        const nextText = I18n
+          ? I18n.t('skipBtn', lang, { sec: skipSec })
+          : `Пропуск (${skipSec} сек)`;
+        if (skipTextNode.textContent !== nextText) {
+          skipTextNode.textContent = nextText;
+        }
+      }
     }
 
     _syncGeometry() {
       if (!this.video || !this.host || !this.canvas) return;
+      this._updateCompactMode();
       if (!this.active) {
         this.canvas.classList.add('ls-hidden');
         return;
@@ -572,21 +858,8 @@
         }
       }
 
-      const skipSec = currentSettings.skipDuration || 85;
-      const skipHotkey = currentSettings.hotkeySkip || 'Alt+X';
-      const skipAllowed = Boolean(currentSettings.skipOpEnabled);
-      if (this.skipBtn) {
-        this.skipBtn.classList.toggle('ls-hidden', !skipAllowed);
-        this.skipBtn.title = I18n
-          ? I18n.t('skipBtnTitle', lang, { sec: skipSec, key: skipHotkey })
-          : `Пропустить опенинг / эндинг (${skipSec} сек) [${skipHotkey}]`;
-        const skipTextNode = this.skipBtn.querySelector('.ls-skip-text');
-        if (skipTextNode) {
-          skipTextNode.textContent = I18n
-            ? I18n.t('skipBtn', lang, { sec: skipSec })
-            : `Пропуск (${skipSec} сек)`;
-        }
-      }
+      this._updateCompactMode();
+      this._updateSkipAvailability();
 
       this.splitHandleEl.classList.toggle('ls-hidden', !splitAllowed);
       this.splitLeftLabel.classList.toggle('ls-hidden', !splitAllowed);
@@ -697,6 +970,7 @@
     skipOpening() {
       if (!this.video || typeof this.video.currentTime !== 'number') return false;
       if (this.video.readyState < 1 && !this.video.srcObject) return false;
+      if (this._isLiveStream()) return false;
 
       const now = Date.now();
       if (now - lastSkipTimestamp < 400) {
@@ -780,16 +1054,16 @@
       this._cancelHideTimer();
       if (this._osdTimer) clearTimeout(this._osdTimer);
       if (this.resizeObserver) this.resizeObserver.disconnect();
+      if (this._boundDocMove) document.removeEventListener('pointermove', this._boundDocMove);
+      if (this._boundDocLeave) document.removeEventListener('mouseleave', this._boundDocLeave);
+      if (this._boundWinBlur) window.removeEventListener('blur', this._boundWinBlur);
+      if (this._boundVisChange) document.removeEventListener('visibilitychange', this._boundVisChange);
+      if (this._boundWindowMove) window.removeEventListener('mousemove', this._boundWindowMove);
+      if (this._boundWindowUp) window.removeEventListener('mouseup', this._boundWindowUp);
       if (this.pipeline) this.pipeline.destroy();
       [this.canvas, this.controlsEl, this.skipBtn, this.osdBadge, this.hudEl, this.splitHandleEl, this.splitLeftLabel, this.splitRightLabel, this.toastEl]
         .forEach(el => { if (el && el.parentNode) el.parentNode.removeChild(el); });
     }
-  }
-
-  function escapeHtml(str) {
-    return String(str).replace(/[&<>"']/g, ch => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    }[ch]));
   }
 
   function scanAndAttach() {
@@ -810,11 +1084,14 @@
       }
     });
 
-    // Prune removed videos
+    // Prune removed videos and keep live/compact state synced
     for (const [v, ctrl] of attachedVideos.entries()) {
       if (!document.contains(v) && !v.isConnected) {
         ctrl.destroy();
         attachedVideos.delete(v);
+      } else {
+        ctrl._updateCompactMode();
+        ctrl._updateSkipAvailability();
       }
     }
   }
@@ -1153,7 +1430,18 @@
     }
   }, true);
 
-  const mo = new MutationObserver(() => scanAndAttach());
+  let moPendingTimer = null;
+  const mo = new MutationObserver((mutations) => {
+    const onlyOwnUi = mutations.every((m) => {
+      const t = m.target;
+      return t && t.closest && t.closest('.anipure-overlay-controls, .anipure-skip-btn, .anipure-osd-badge, .anipure-hud, .anipure-toast');
+    });
+    if (onlyOwnUi || moPendingTimer) return;
+    moPendingTimer = setTimeout(() => {
+      moPendingTimer = null;
+      scanAndAttach();
+    }, 120);
+  });
   mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
   const scanTimer = setInterval(() => {
     if (typeof chrome !== 'undefined' && chrome.runtime && !isExtensionContextValid()) {

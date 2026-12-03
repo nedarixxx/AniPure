@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nedarixxx/AniPure/releases"><img src="https://img.shields.io/badge/версия-0.2.1-3b82f6.svg" alt="Версия"></a>
+  <a href="https://github.com/nedarixxx/AniPure/releases"><img src="https://img.shields.io/badge/версия-0.3.0-3b82f6.svg" alt="Версия"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/лицензия-MIT-10b981.svg" alt="Лицензия"></a>
   <a href="manifest.json"><img src="https://img.shields.io/badge/Manifest-V3-f59e0b.svg" alt="Manifest V3"></a>
   <a href="src/engine/webgl-pipeline.js"><img src="https://img.shields.io/badge/WebGL2-Аппаратное%20ускорение-8b5cf6.svg" alt="WebGL2"></a>

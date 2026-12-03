@@ -3,7 +3,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const PORT = 4291;
@@ -125,7 +125,9 @@ async function run() {
   const chromePath = findChrome();
   const server = await startStaticServer();
   const userDataDir = path.join(ROOT, '.tmp-e2e-profile');
-  fs.rmSync(userDataDir, { recursive: true, force: true });
+  try {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  } catch (_) {}
 
   const proc = spawn(chromePath, [
     '--headless=new',
@@ -182,7 +184,11 @@ async function run() {
       slider.dispatchEvent(new Event('input'));
       const casText = document.getElementById('valCas').textContent;
 
-      return { amoledBg, overflowX, anyClipped, modeCards, colorCount, cpDesc, playerBtnChecked, casText, skipChecked, skipDurationVal, skipHotkeyVal };
+      const verLink = document.querySelector('.brand-ver');
+      const brandVersionText = verLink ? verLink.textContent.trim() : '';
+      const brandVersionHref = verLink ? verLink.getAttribute('href') : '';
+
+      return { amoledBg, overflowX, anyClipped, modeCards, colorCount, cpDesc, playerBtnChecked, casText, skipChecked, skipDurationVal, skipHotkeyVal, brandVersionText, brandVersionHref };
     })()`);
 
     // Capture screenshot of Tab 2 ("Цвет и текст") in AMOLED theme
@@ -198,6 +204,9 @@ async function run() {
     if (popupCheck.amoledBg !== 'rgb(0, 0, 0)') throw new Error('AMOLED background is not true black: ' + popupCheck.amoledBg);
     if (lightBg !== 'rgb(255, 255, 255)') throw new Error('Light background is not white: ' + lightBg);
     if (popupCheck.overflowX || popupCheck.anyClipped) throw new Error('Popup UI overflow/clipping detected');
+    if (popupCheck.brandVersionText !== '0.3.0' || popupCheck.brandVersionHref !== 'https://github.com/nedarixxx/AniPure') {
+      throw new Error('Brand version link check failed: ' + JSON.stringify(popupCheck));
+    }
     if (popupCheck.modeCards < 6 || popupCheck.colorCount !== 6 || !popupCheck.playerBtnChecked || popupCheck.casText !== '60%' || !popupCheck.skipChecked || !popupCheck.skipDurationVal.includes('85') || popupCheck.skipHotkeyVal !== 'Alt+X') {
       throw new Error('New popup controls failed: ' + JSON.stringify(popupCheck));
     }
@@ -376,7 +385,47 @@ async function run() {
       await new Promise(r => setTimeout(r, 300));
       const displayAfterResume = canvas ? getComputedStyle(canvas).display : 'missing';
       const handleAfterResume = handle ? getComputedStyle(handle).display : 'missing';
-      return { displayWhenOff, handleWhenOff, displayAfterResume, handleAfterResume };
+
+      // 4) Live Stream check: duration === Infinity MUST hide Skip button and block skipOpening()
+      const videoEl = document.querySelector('video');
+      const skipBtn = document.querySelector('.anipure-skip-btn, .lumascale-skip-btn');
+      let liveSkipDisplay = 'missing';
+      let liveSkipCalled = false;
+      let restoredSkipDisplay = 'missing';
+      if (videoEl && skipBtn) {
+        const origDesc = Object.getOwnPropertyDescriptor(videoEl, 'duration');
+        Object.defineProperty(videoEl, 'duration', { get() { return Infinity; }, configurable: true });
+        videoEl.dispatchEvent(new Event('durationchange'));
+        await new Promise(r => setTimeout(r, 120));
+        liveSkipDisplay = getComputedStyle(skipBtn).display;
+        liveSkipCalled = api.skipOpening();
+
+        // Restore finite VOD duration
+        if (origDesc) Object.defineProperty(videoEl, 'duration', origDesc);
+        videoEl.dispatchEvent(new Event('durationchange'));
+        await new Promise(r => setTimeout(r, 120));
+        restoredSkipDisplay = getComputedStyle(skipBtn).display;
+      }
+
+      // 5) Miniplayer / PiP compact mode check: <= 540px width moves controls to top-center (ls-compact)
+      const stage = document.getElementById('playerStage');
+      const controls = document.querySelector('.anipure-overlay-controls, .lumascale-overlay-controls');
+      let compactApplied = false;
+      let compactTopRightClear = false;
+      if (stage && controls) {
+        const prevWidth = stage.style.width;
+        stage.style.width = '390px';
+        await new Promise(r => setTimeout(r, 200));
+        compactApplied = controls.classList.contains('ls-compact');
+        const stRect = stage.getBoundingClientRect();
+        const ctrlRect = controls.getBoundingClientRect();
+        // Top-right 44px corner (where YouTube miniplayer Close X sits) must stay unobstructed
+        compactTopRightClear = ctrlRect.right <= stRect.right - 36;
+        stage.style.width = prevWidth;
+        await new Promise(r => setTimeout(r, 150));
+      }
+
+      return { displayWhenOff, handleWhenOff, displayAfterResume, handleAfterResume, liveSkipDisplay, liveSkipCalled, restoredSkipDisplay, compactApplied, compactTopRightClear };
     })()`);
 
     console.log('[E2E 3/3] Video pipeline result:', { ...videoCheck, ...disableCheck, screenshotSaved: shotPath });
@@ -428,16 +477,35 @@ async function run() {
     if (disableCheck.displayAfterResume === 'none' || disableCheck.handleAfterResume !== 'none') {
       throw new Error('Resume state incorrect: ' + JSON.stringify(disableCheck));
     }
+    if (disableCheck.liveSkipDisplay !== 'none' || disableCheck.liveSkipCalled !== false || disableCheck.restoredSkipDisplay === 'none') {
+      throw new Error('Live stream skip-button hiding check failed: ' + JSON.stringify(disableCheck));
+    }
+    if (!disableCheck.compactApplied || !disableCheck.compactTopRightClear) {
+      throw new Error('Miniplayer/PiP compact layout check failed: ' + JSON.stringify(disableCheck));
+    }
     if (cdp.errors.length > 0) {
       throw new Error('Runtime JS/WebGL errors detected: ' + cdp.errors.join(' | '));
     }
 
     console.log('[E2E] ALL 3 WEBGL2 + UI TESTS PASSED (100% PASS)');
   } finally {
-    if (cdp) cdp.close();
-    proc.kill();
+    if (cdp) {
+      try { await cdp.send('Browser.close'); } catch (_) {}
+      cdp.close();
+    }
+    if (process.platform === 'win32' && proc.pid) {
+      try {
+        execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+      } catch (_) {}
+    } else {
+      try { proc.kill(); } catch (_) {}
+    }
     server.close();
-    setTimeout(() => fs.rmSync(userDataDir, { recursive: true, force: true }), 400);
+    setTimeout(() => {
+      try {
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+      } catch (_) {}
+    }, 600);
   }
 }
 
