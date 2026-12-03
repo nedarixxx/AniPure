@@ -28,7 +28,7 @@
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
-  transition: opacity 0.22s ease, visibility 0.22s ease !important;
+  transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.2s ease !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
 }
 
@@ -44,32 +44,50 @@
 .lumascale-pill-btn {
   appearance: none !important;
   border: 1px solid rgba(255, 255, 255, 0.16) !important;
-  background: rgba(12, 13, 16, 0.82) !important;
-  color: #e6e8ec !important;
+  background: rgba(10, 11, 14, 0.86) !important;
+  color: #edf0f5 !important;
   font-size: 11px !important;
   font-weight: 500 !important;
   line-height: 1 !important;
   padding: 6px 10px !important;
-  border-radius: 6px !important;
+  border-radius: 7px !important;
   cursor: pointer !important;
   display: inline-flex !important;
   align-items: center !important;
   gap: 5px !important;
-  backdrop-filter: blur(6px) !important;
-  transition: background 0.15s ease, border-color 0.15s ease !important;
+  white-space: nowrap !important;
+  font-variant-numeric: tabular-nums !important;
+  backdrop-filter: blur(10px) saturate(135%) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease, color 0.15s ease !important;
 }
 
 .anipure-pill-btn:hover,
 .lumascale-pill-btn:hover {
-  background: rgba(24, 26, 32, 0.92) !important;
-  border-color: rgba(255, 255, 255, 0.3) !important;
+  background: rgba(24, 26, 33, 0.94) !important;
+  border-color: rgba(255, 255, 255, 0.32) !important;
+  color: #ffffff !important;
+}
+
+.anipure-pill-btn:active,
+.lumascale-pill-btn:active {
+  transform: scale(0.97) !important;
+}
+
+.anipure-pill-btn:focus-visible,
+.lumascale-pill-btn:focus-visible,
+.anipure-skip-btn:focus-visible,
+.lumascale-skip-btn:focus-visible {
+  outline: 2px solid #10b981 !important;
+  outline-offset: 2px !important;
 }
 
 .anipure-pill-btn.ls-active,
 .lumascale-pill-btn.ls-active {
-  background: rgba(12, 13, 16, 0.92) !important;
-  border-color: rgba(16, 185, 129, 0.85) !important;
+  background: rgba(10, 24, 19, 0.90) !important;
+  border-color: rgba(16, 185, 129, 0.78) !important;
   color: #ffffff !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(16, 185, 129, 0.22) !important;
 }
 
 .anipure-hud,
@@ -78,17 +96,19 @@
   top: 12px !important;
   left: 12px !important;
   z-index: 2147483640 !important;
-  background: rgba(8, 9, 12, 0.82) !important;
+  background: rgba(10, 11, 14, 0.84) !important;
   border: 1px solid rgba(255, 255, 255, 0.14) !important;
-  color: #dfe3ea !important;
+  color: #e4e7ee !important;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace !important;
+  font-variant-numeric: tabular-nums !important;
   font-size: 11px !important;
-  line-height: 1.45 !important;
-  padding: 6px 9px !important;
+  line-height: 1.4 !important;
+  padding: 5px 9px !important;
   border-radius: 6px !important;
   pointer-events: none !important;
   white-space: nowrap !important;
-  backdrop-filter: blur(6px) !important;
+  backdrop-filter: blur(10px) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4) !important;
 }
 
 .anipure-split-handle,
@@ -115,8 +135,8 @@
   bottom: 0 !important;
   left: 50% !important;
   width: 1px !important;
-  background: rgba(255, 255, 255, 0.72) !important;
-  box-shadow: 0 0 4px rgba(0, 0, 0, 0.8) !important;
+  background: rgba(255, 255, 255, 0.78) !important;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.85) !important;
   pointer-events: none !important;
 }
 
@@ -126,29 +146,38 @@
   z-index: 1 !important;
   width: 24px !important;
   height: 36px !important;
-  border-radius: 6px !important;
-  background: rgba(10, 11, 14, 0.90) !important;
-  border: 1px solid rgba(255, 255, 255, 0.5) !important;
+  border-radius: 7px !important;
+  background: rgba(10, 11, 14, 0.92) !important;
+  border: 1px solid rgba(255, 255, 255, 0.45) !important;
   color: #ffffff !important;
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
   font-size: 10px !important;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55) !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6) !important;
+  transition: transform 0.14s ease, border-color 0.14s ease !important;
+}
+
+.anipure-split-handle:hover .anipure-split-knob,
+.lumascale-split-handle:hover .lumascale-split-knob {
+  border-color: rgba(255, 255, 255, 0.85) !important;
+  transform: scale(1.06) !important;
 }
 
 .anipure-split-label,
 .lumascale-split-label {
   position: absolute !important;
   bottom: 52px !important;
-  padding: 3px 8px !important;
-  border-radius: 4px !important;
-  background: rgba(8, 9, 12, 0.80) !important;
+  padding: 4px 8px !important;
+  border-radius: 5px !important;
+  background: rgba(10, 11, 14, 0.84) !important;
   border: 1px solid rgba(255, 255, 255, 0.16) !important;
   color: #e6e8ec !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   font-size: 11px !important;
+  font-weight: 500 !important;
   pointer-events: none !important;
+  backdrop-filter: blur(8px) !important;
   z-index: 2147483639 !important;
 }
 
@@ -159,13 +188,16 @@
   left: 50% !important;
   transform: translateX(-50%) !important;
   z-index: 2147483642 !important;
-  background: rgba(12, 13, 16, 0.92) !important;
+  background: rgba(10, 11, 14, 0.92) !important;
   border: 1px solid rgba(255, 255, 255, 0.2) !important;
-  color: #f0f2f5 !important;
+  color: #f4f5f7 !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   font-size: 12px !important;
+  font-weight: 500 !important;
   padding: 7px 12px !important;
-  border-radius: 6px !important;
+  border-radius: 7px !important;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5) !important;
+  backdrop-filter: blur(10px) !important;
   pointer-events: none !important;
 }
 
@@ -179,8 +211,8 @@
   z-index: 2147483647 !important;
   appearance: none !important;
   border: 1px solid rgba(255, 255, 255, 0.18) !important;
-  background: rgba(12, 13, 16, 0.85) !important;
-  color: #ffffff !important;
+  background: rgba(10, 11, 14, 0.86) !important;
+  color: #f4f5f7 !important;
   font-size: 11px !important;
   font-weight: 500 !important;
   line-height: 1 !important;
@@ -190,21 +222,23 @@
   display: inline-flex !important;
   align-items: center !important;
   gap: 6px !important;
-  backdrop-filter: blur(8px) !important;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4) !important;
+  font-variant-numeric: tabular-nums !important;
+  backdrop-filter: blur(10px) saturate(135%) !important;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
-  transition: opacity 0.22s ease, visibility 0.22s ease, background 0.15s ease, border-color 0.15s ease, transform 0.12s ease !important;
+  transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.2s ease, background 0.15s ease, border-color 0.15s ease, transform 0.14s ease !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
   user-select: none !important;
 }
 
 .anipure-skip-btn:hover,
 .lumascale-skip-btn:hover {
-  background: rgba(24, 26, 34, 0.95) !important;
-  border-color: rgba(255, 255, 255, 0.35) !important;
-  transform: translateY(-50%) scale(1.04) !important;
+  background: rgba(24, 27, 35, 0.95) !important;
+  border-color: rgba(255, 255, 255, 0.36) !important;
+  color: #ffffff !important;
+  transform: translateY(-50%) scale(1.03) !important;
 }
 
 .anipure-skip-btn:active,
@@ -227,19 +261,20 @@
   left: 50% !important;
   transform: translate(-50%, -50%) scale(0.92) !important;
   z-index: 2147483647 !important;
-  background: rgba(10, 11, 14, 0.88) !important;
+  background: rgba(10, 11, 14, 0.90) !important;
   border: 1px solid rgba(255, 255, 255, 0.24) !important;
   color: #ffffff !important;
   font-size: 14px !important;
   font-weight: 600 !important;
   line-height: 1 !important;
-  padding: 12px 20px !important;
+  padding: 11px 18px !important;
   border-radius: 10px !important;
   display: inline-flex !important;
   align-items: center !important;
-  gap: 9px !important;
+  gap: 8px !important;
+  font-variant-numeric: tabular-nums !important;
   backdrop-filter: blur(12px) !important;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5) !important;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55) !important;
   pointer-events: none !important;
   opacity: 0 !important;
   transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), transform 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
@@ -249,7 +284,74 @@
 .anipure-osd-badge.ls-show,
 .lumascale-osd-badge.ls-show {
   opacity: 1 !important;
-  transform: translate(-50%, -50%) scale(1.05) !important;
+  transform: translate(-50%, -50%) scale(1.03) !important;
+}
+
+/* Compact / Miniplayer / PiP Layout — keeps top-left Expand and top-right Close (X) clear */
+.anipure-overlay-controls.ls-compact,
+.lumascale-overlay-controls.ls-compact {
+  top: 8px !important;
+  left: 50% !important;
+  right: auto !important;
+  transform: translateX(-50%) !important;
+  gap: 4px !important;
+  max-width: calc(100% - 96px) !important;
+}
+
+.anipure-overlay-controls.ls-compact .anipure-pill-btn,
+.lumascale-overlay-controls.ls-compact .lumascale-pill-btn {
+  padding: 4px 8px !important;
+  font-size: 10px !important;
+  border-radius: 5px !important;
+  gap: 4px !important;
+}
+
+.anipure-overlay-controls.ls-ultra-compact .ls-split-text,
+.anipure-overlay-controls.ls-ultra-compact .ls-shot-text {
+  display: none !important;
+}
+
+.anipure-skip-btn.ls-compact,
+.lumascale-skip-btn.ls-compact {
+  top: auto !important;
+  bottom: 38px !important;
+  right: 8px !important;
+  transform: none !important;
+  padding: 5px 9px !important;
+  font-size: 10.5px !important;
+  border-radius: 6px !important;
+  gap: 4px !important;
+}
+
+.anipure-skip-btn.ls-compact:hover,
+.lumascale-skip-btn.ls-compact:hover {
+  transform: scale(1.03) !important;
+}
+
+.anipure-skip-btn.ls-compact:active,
+.lumascale-skip-btn.ls-compact:active {
+  transform: scale(0.97) !important;
+}
+
+.anipure-hud.ls-compact,
+.lumascale-hud.ls-compact {
+  top: auto !important;
+  bottom: 38px !important;
+  left: 8px !important;
+  font-size: 10px !important;
+  padding: 4px 7px !important;
+}
+
+.anipure-hud.ls-ultra-compact,
+.lumascale-hud.ls-ultra-compact {
+  display: none !important;
+}
+
+.anipure-split-label.ls-compact,
+.lumascale-split-label.ls-compact {
+  bottom: 38px !important;
+  font-size: 10px !important;
+  padding: 2px 6px !important;
 }
 
 /* Guard: ensure hidden elements are always display none */
@@ -265,4 +367,19 @@
   visibility: hidden !important;
   opacity: 0 !important;
   pointer-events: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anipure-overlay-controls,
+  .lumascale-overlay-controls,
+  .anipure-pill-btn,
+  .lumascale-pill-btn,
+  .anipure-skip-btn,
+  .lumascale-skip-btn,
+  .anipure-osd-badge,
+  .lumascale-osd-badge,
+  .anipure-split-knob,
+  .lumascale-split-knob {
+    transition: none !important;
+  }
 }
