@@ -333,6 +333,44 @@ async function run() {
       const osdText = osdBadge ? osdBadge.textContent : '';
       const osdShown = osdBadge ? osdBadge.classList.contains('ls-show') : false;
 
+      // Test slight pointer move away from Skip button (still near right edge, NOT center) autohides cleanly
+      let skipSlightMoveShown = '';
+      let skipSlightMoveHidden = '';
+      if (host && skipBtn) {
+        skipBtn.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 260));
+        skipSlightMoveShown = getComputedStyle(skipBtn).opacity;
+        skipBtn.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+        host.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: hostRect.right - 110,
+          clientY: hostRect.top + hostRect.height * 0.50
+        }));
+        await new Promise(r => setTimeout(r, 1250));
+        skipSlightMoveHidden = getComputedStyle(skipBtn).opacity;
+      }
+
+      // Test fullscreenchange hides visible controls & Skip button cleanly without leaving them stuck
+      let fsControlsHidden = '';
+      let fsSkipHidden = '';
+      if (host && controls && skipBtn) {
+        host.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: hostRect.right - 20,
+          clientY: hostRect.top + 20
+        }));
+        host.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: hostRect.right - 25,
+          clientY: hostRect.top + hostRect.height * 0.50
+        }));
+        await new Promise(r => setTimeout(r, 150));
+        document.dispatchEvent(new Event('fullscreenchange'));
+        await new Promise(r => setTimeout(r, 750));
+        fsControlsHidden = getComputedStyle(controls).opacity;
+        fsSkipHidden = getComputedStyle(skipBtn).opacity;
+      }
+
       return {
         handleWhenSplitOff,
         handleWhenSplitOn,
@@ -347,7 +385,11 @@ async function run() {
           timeBeforeSkip,
           timeAfterSkip,
           osdShown,
-          osdText
+          osdText,
+          skipSlightMoveShown,
+          skipSlightMoveHidden,
+          fsControlsHidden,
+          fsSkipHidden
         },
         overlayCheck: {
           toggleText,
@@ -467,6 +509,12 @@ async function run() {
     }
     if (Math.round(videoCheck.skipCheck.timeAfterSkip - videoCheck.skipCheck.timeBeforeSkip) !== 85) {
       throw new Error('Skip button did not advance video currentTime by 85s: ' + JSON.stringify(videoCheck.skipCheck));
+    }
+    if (videoCheck.skipCheck.skipSlightMoveShown !== '1' || videoCheck.skipCheck.skipSlightMoveHidden !== '0') {
+      throw new Error('Skip button remained stuck after slight cursor move away: ' + JSON.stringify(videoCheck.skipCheck));
+    }
+    if (videoCheck.skipCheck.fsControlsHidden !== '0' || videoCheck.skipCheck.fsSkipHidden !== '0') {
+      throw new Error('Overlay controls/skip stayed visible after fullscreenchange: ' + JSON.stringify(videoCheck.skipCheck));
     }
     if (videoCheck.displayWhenOn === 'none' || videoCheck.canvasW < 1920) {
       throw new Error('WebGL2 Anime4K canvas did not upscale properly: ' + JSON.stringify(videoCheck));

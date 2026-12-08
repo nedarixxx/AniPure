@@ -287,6 +287,7 @@
         this.skipBtn.addEventListener('mouseleave', (e) => {
           this._updatePointerCoords(e);
           this._isPointerOverSkip = false;
+          this._isPointerInSkipHotspot = false;
           this._checkSkipLeave();
         });
       }
@@ -355,13 +356,19 @@
         this._forceHideAllOverlays();
       });
       this.video.addEventListener('leavepictureinpicture', () => {
+        this._forceHideAllOverlays(true, 600);
         setTimeout(() => this._syncGeometry(), 60);
       });
-      document.addEventListener('fullscreenchange', () => {
+      this._boundFsChange = () => {
+        // Clear stale coordinates & hotspot state across fullscreen layout jumps
+        this._forceHideAllOverlays(true, 450);
         setTimeout(() => this._syncGeometry(), 80);
-      });
+        setTimeout(() => this._syncGeometry(), 250);
+      };
+      document.addEventListener('fullscreenchange', this._boundFsChange);
+      document.addEventListener('webkitfullscreenchange', this._boundFsChange);
 
-      // Direct hover on controls: stays visible while hovering, cancels its hide timer
+      // Direct hover on controls: stays visible only while pointer is over controls
       this.controlsEl.addEventListener('mouseenter', (e) => {
         markUserInteraction(this);
         this._updatePointerCoords(e);
@@ -380,11 +387,12 @@
       this.controlsEl.addEventListener('mouseleave', (e) => {
         this._updatePointerCoords(e);
         this._isPointerOverControls = false;
+        this._isPointerInHotspot = false;
         this._checkControlsLeave();
       });
 
       // Corner / miniplayer trigger detection on player:
-      // Controls and Skip button track their own hotspots and hide reliably after 1s of leaving.
+      // Hotspots wake the button and start an auto-hide timer; only direct button hover pins it.
       const handlePlayerMove = (e) => {
         markUserInteraction(this);
         this._updatePointerCoords(e);
@@ -400,23 +408,27 @@
         this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
 
         const { inControlsZone, inSkipZone } = this._getHotspotZones(rect, e.clientX, e.clientY);
+        this._isPointerInHotspot = inControlsZone;
+        this._isPointerInSkipHotspot = inSkipZone;
 
-        if (this._isPointerOverControls || inControlsZone) {
-          this._isPointerInHotspot = inControlsZone;
+        if (this._isPointerOverControls) {
           this._cancelControlsHideTimer();
           if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
-        } else if (this._isPointerInHotspot || (this.controlsEl && this.controlsEl.classList.contains('ls-visible'))) {
-          this._isPointerInHotspot = false;
+        } else if (inControlsZone) {
+          if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
+          this._scheduleHideControls(1000);
+        } else if (this.controlsEl && this.controlsEl.classList.contains('ls-visible')) {
           this._checkControlsLeave();
         }
 
         const canSkip = currentSettings.skipOpEnabled && !this._isLiveStream();
-        if (canSkip && (this._isPointerOverSkip || inSkipZone)) {
-          this._isPointerInSkipHotspot = inSkipZone;
+        if (canSkip && this._isPointerOverSkip) {
           this._cancelSkipHideTimer();
           if (this.skipBtn) this.skipBtn.classList.add('ls-visible');
-        } else if (this._isPointerInSkipHotspot || (this.skipBtn && this.skipBtn.classList.contains('ls-visible'))) {
-          this._isPointerInSkipHotspot = false;
+        } else if (canSkip && inSkipZone) {
+          if (this.skipBtn) this.skipBtn.classList.add('ls-visible');
+          this._scheduleHideSkip(1000);
+        } else if (this.skipBtn && this.skipBtn.classList.contains('ls-visible')) {
           this._checkSkipLeave();
         }
       };
@@ -452,13 +464,21 @@
         const rect = root ? root.getBoundingClientRect() : null;
         const inRoot = rect && e.clientX >= rect.left && e.clientX <= rect.right &&
                        e.clientY >= rect.top && e.clientY <= rect.bottom;
+        this._isPointerOverControls = this._isElementHovered(this.controlsEl);
+        this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
+
         if (!inRoot) {
-          this._isPointerOverControls = this._isElementHovered(this.controlsEl);
-          this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
           this._isPointerInHotspot = false;
           this._isPointerInSkipHotspot = false;
-          if (!this._isPointerOverControls) this._checkControlsLeave();
-          if (!this._isPointerOverSkip) this._checkSkipLeave();
+          if (ctrlVis && !this._isPointerOverControls) this._checkControlsLeave();
+          if (skipVis && !this._isPointerOverSkip) this._checkSkipLeave();
+        } else {
+          if (ctrlVis && !this._isPointerOverControls && !this._controlsHideTimer) {
+            this._scheduleHideControls(1000);
+          }
+          if (skipVis && !this._isPointerOverSkip && !this._skipHideTimer) {
+            this._scheduleHideSkip(1000);
+          }
         }
       };
 
@@ -527,20 +547,20 @@
                                (x <= rect.right - marginX) &&
                                (y >= rect.top - 4) &&
                                (y <= rect.top + 48);
-        const inSkipZone = (x >= rect.right - Math.min(rect.width * 0.45, 160)) &&
+        const inSkipZone = (x >= rect.right - Math.min(rect.width * 0.40, 140)) &&
                            (x <= rect.right + 10) &&
-                           (y >= rect.bottom - 94) &&
-                           (y <= rect.bottom - 18);
+                           (y >= rect.bottom - 90) &&
+                           (y <= rect.bottom - 22);
         return { inControlsZone, inSkipZone };
       }
-      const inControlsZone = (x >= rect.right - 250) &&
+      const inControlsZone = (x >= rect.right - 220) &&
                              (x <= rect.right + 10) &&
-                             (y >= rect.top - 10) &&
-                             (y <= rect.top + 60);
-      const inSkipZone = (x >= rect.right - 180) &&
+                             (y >= rect.top - 8) &&
+                             (y <= rect.top + 52);
+      const inSkipZone = (x >= rect.right - 135) &&
                          (x <= rect.right + 10) &&
-                         (y >= rect.top + rect.height * 0.30) &&
-                         (y <= rect.top + rect.height * 0.70);
+                         (y >= rect.top + rect.height * 0.40) &&
+                         (y <= rect.top + rect.height * 0.60);
       return { inControlsZone, inSkipZone };
     }
 
@@ -554,12 +574,12 @@
       } else {
         this._isPointerInHotspot = false;
       }
-      if (!this._isPointerOverControls && !this._isPointerInHotspot) {
+      if (!this._isPointerOverControls) {
         this._scheduleHideControls(1000);
       }
     }
 
-    _forceHideAllOverlays(schedule = false) {
+    _forceHideAllOverlays(schedule = false, delay = 1000) {
       this._lastPointerX = null;
       this._lastPointerY = null;
       this._isPointerOverControls = false;
@@ -567,8 +587,12 @@
       this._isPointerOverSkip = false;
       this._isPointerInSkipHotspot = false;
       if (schedule) {
-        this._scheduleHideControls(1000);
-        this._scheduleHideSkip(1000);
+        if (this.controlsEl && this.controlsEl.classList.contains('ls-visible')) {
+          this._scheduleHideControls(delay);
+        }
+        if (this.skipBtn && this.skipBtn.classList.contains('ls-visible')) {
+          this._scheduleHideSkip(delay);
+        }
       } else {
         this._cancelControlsHideTimer();
         this._cancelSkipHideTimer();
@@ -597,12 +621,12 @@
     }
 
     _checkControlsLeave() {
-      if (this._isPointerOverControls || this._isPointerInHotspot) return;
+      if (this._isPointerOverControls || this._controlsHideTimer) return;
       this._scheduleHideControls(1000);
     }
 
     _checkSkipLeave() {
-      if (this._isPointerOverSkip || this._isPointerInSkipHotspot) return;
+      if (this._isPointerOverSkip || this._skipHideTimer) return;
       this._scheduleHideSkip(1000);
     }
 
@@ -611,18 +635,7 @@
       this._controlsHideTimer = setTimeout(() => {
         this._controlsHideTimer = null;
         this._isPointerOverControls = this._isElementHovered(this.controlsEl);
-        if (this._lastPointerX !== null && this._lastPointerY !== null) {
-          const root = this._getEffectiveRoot();
-          if (root) {
-            this._isPointerInHotspot = this._getHotspotZones(
-              root.getBoundingClientRect(),
-              this._lastPointerX,
-              this._lastPointerY
-            ).inControlsZone;
-          }
-        }
-        if (this._isPointerOverControls || this._isPointerInHotspot) {
-          // Reschedule instead of dropping the timer so controls can never stay stuck visible
+        if (this._isPointerOverControls) {
           if (this.controlsEl && this.controlsEl.classList.contains('ls-visible')) {
             this._scheduleHideControls(500);
           }
@@ -639,17 +652,7 @@
       this._skipHideTimer = setTimeout(() => {
         this._skipHideTimer = null;
         this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
-        if (this._lastPointerX !== null && this._lastPointerY !== null) {
-          const root = this._getEffectiveRoot();
-          if (root) {
-            this._isPointerInSkipHotspot = this._getHotspotZones(
-              root.getBoundingClientRect(),
-              this._lastPointerX,
-              this._lastPointerY
-            ).inSkipZone;
-          }
-        }
-        if ((this._isPointerOverSkip || this._isPointerInSkipHotspot) && !this._isLiveStream()) {
+        if (this._isPointerOverSkip && !this._isLiveStream()) {
           if (this.skipBtn && this.skipBtn.classList.contains('ls-visible')) {
             this._scheduleHideSkip(500);
           }
@@ -1058,6 +1061,10 @@
       if (this._boundDocLeave) document.removeEventListener('mouseleave', this._boundDocLeave);
       if (this._boundWinBlur) window.removeEventListener('blur', this._boundWinBlur);
       if (this._boundVisChange) document.removeEventListener('visibilitychange', this._boundVisChange);
+      if (this._boundFsChange) {
+        document.removeEventListener('fullscreenchange', this._boundFsChange);
+        document.removeEventListener('webkitfullscreenchange', this._boundFsChange);
+      }
       if (this._boundWindowMove) window.removeEventListener('mousemove', this._boundWindowMove);
       if (this._boundWindowUp) window.removeEventListener('mouseup', this._boundWindowUp);
       if (this.pipeline) this.pipeline.destroy();
