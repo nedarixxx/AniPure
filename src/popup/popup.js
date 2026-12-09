@@ -23,6 +23,7 @@
     tierRail: document.getElementById('tierRail'),
     tierHint: document.getElementById('tierHint'),
     modeList: document.getElementById('modeList'),
+    modeCustomBadge: document.getElementById('modeCustomBadge'),
     resRail: document.getElementById('resRail'),
     interpRail: document.getElementById('interpRail'),
     colorGrid: document.getElementById('colorGrid'),
@@ -67,24 +68,24 @@
   };
 
   let persistQueue = Promise.resolve();
+  let sliderDebounceTimer = null;
+  let pendingSliderPatch = null;
 
-  function persist(patch) {
-    // Synchronous optimistic update so UI is immediately responsive
-    settings = Config.mergeSettings({
-      ...settings,
-      ...patch,
-      customParams: {
-        ...(settings.customParams || {}),
-        ...(patch.customParams || {})
-      }
-    });
-    renderUI();
+  function setSliderTrackFill(input) {
+    if (!input) return;
+    const min = Number(input.min || 0);
+    const max = Number(input.max || 100);
+    const val = Number(input.value || 0);
+    const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+    input.style.setProperty('--pct', pct.toFixed(1) + '%');
+  }
 
+  function flushPersist(patch) {
     if (hasChrome) {
       persistQueue = persistQueue.then(() => new Promise((resolve) => {
         chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
           const stored = (res && (res.anipureSettings || res.lumascaleSettings)) || {};
-          settings = Config.mergeSettings({
+          const next = Config.mergeSettings({
             ...stored,
             ...patch,
             customParams: {
@@ -92,11 +93,12 @@
               ...(patch.customParams || {})
             }
           });
+          settings = next;
           chrome.storage.local.set({
-            anipureSettings: settings,
-            lumascaleSettings: settings
+            anipureSettings: next,
+            lumascaleSettings: next
           }, () => {
-            chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings }).catch(() => {});
+            chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings: next }).catch(() => {});
             resolve();
           });
         });
@@ -121,6 +123,63 @@
     }
   }
 
+  function persist(patch) {
+    if (sliderDebounceTimer) {
+      clearTimeout(sliderDebounceTimer);
+      sliderDebounceTimer = null;
+      if (pendingSliderPatch) {
+        patch = {
+          ...pendingSliderPatch,
+          ...patch,
+          customParams: {
+            ...(pendingSliderPatch.customParams || {}),
+            ...(patch.customParams || {})
+          }
+        };
+        pendingSliderPatch = null;
+      }
+    }
+    settings = Config.mergeSettings({
+      ...settings,
+      ...patch,
+      customParams: {
+        ...(settings.customParams || {}),
+        ...(patch.customParams || {})
+      }
+    });
+    renderUI();
+    flushPersist(patch);
+  }
+
+  function persistSliderDebounced(patch) {
+    settings = Config.mergeSettings({
+      ...settings,
+      ...patch,
+      customParams: {
+        ...(settings.customParams || {}),
+        ...(patch.customParams || {})
+      }
+    });
+    pendingSliderPatch = pendingSliderPatch
+      ? {
+          ...pendingSliderPatch,
+          ...patch,
+          customParams: {
+            ...(pendingSliderPatch.customParams || {}),
+            ...(patch.customParams || {})
+          }
+        }
+      : patch;
+    renderUI();
+    if (sliderDebounceTimer) clearTimeout(sliderDebounceTimer);
+    sliderDebounceTimer = setTimeout(() => {
+      sliderDebounceTimer = null;
+      const toFlush = pendingSliderPatch;
+      pendingSliderPatch = null;
+      if (toFlush) flushPersist(toFlush);
+    }, 100);
+  }
+
   function applyTheme(theme) {
     const t = theme === 'light' ? 'light' : 'amoled';
     els.html.setAttribute('data-theme', t);
@@ -130,10 +189,11 @@
       : (I18n ? I18n.t('themeAmoled', lang) : 'AMOLED');
   }
 
-  function escapeHtml(str) {
-    return String(str).replace(/[&<>"']/g, ch => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    }[ch]));
+  function clearHotkeyConflict(hintEl, i18nKey, fallbackRu, fallbackEn) {
+    if (!hintEl) return;
+    hintEl.classList.remove('is-error');
+    const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
+    hintEl.textContent = I18n ? I18n.t(i18nKey, lang) : (lang === 'ru' ? fallbackRu : fallbackEn);
   }
 
   function renderUI() {
@@ -146,15 +206,20 @@
 
     // Master power
     els.powerToggleBtn.classList.toggle('on', settings.enabled);
+    els.powerToggleBtn.setAttribute('aria-pressed', String(Boolean(settings.enabled)));
     els.powerText.textContent = settings.enabled
       ? (I18n ? I18n.t('powerOn', lang) : 'ВКЛ')
       : (I18n ? I18n.t('powerOff', lang) : 'ВЫКЛ');
     els.mainContent.classList.toggle('dimmed', !settings.enabled);
-    els.quickSplitBtn.classList.toggle('active', settings.enabled && settings.splitScreen);
+    const splitOn = Boolean(settings.enabled && settings.splitScreen);
+    els.quickSplitBtn.classList.toggle('active', splitOn);
+    els.quickSplitBtn.setAttribute('aria-pressed', String(splitOn));
 
     // Tier rail
     els.tierRail.querySelectorAll('.seg-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.tier === settings.tier);
+      const isAct = btn.dataset.tier === settings.tier;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', String(isAct));
     });
     els.tierHint.textContent = I18n ? I18n.t('tierHint_' + settings.tier, lang) : '';
 
@@ -169,22 +234,37 @@
       els.gpuSummaryLine.textContent = I18n ? I18n.t('gpuNotTested', lang) : 'Тест видеокарты ещё не запускался';
     }
 
-    // Mode radio cards
+    // Mode radio cards + custom mode pill indicator
     els.modeList.querySelectorAll('.mode-item').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.mode === settings.mode);
+      const isAct = btn.dataset.mode === settings.mode;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', String(isAct));
     });
+    if (els.modeCustomBadge) {
+      const isCustom = settings.mode === 'custom';
+      els.modeCustomBadge.hidden = !isCustom;
+      if (isCustom) {
+        els.modeCustomBadge.textContent = I18n ? I18n.t('modeCustomPill', lang) : (lang === 'ru' ? 'Ручная настройка' : 'Custom sliders');
+      }
+    }
 
     // Resolution & Interpolation rails
     els.resRail.querySelectorAll('.seg-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.res === settings.resolution);
+      const isAct = btn.dataset.res === settings.resolution;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', String(isAct));
     });
     els.interpRail.querySelectorAll('.seg-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.interp === settings.interpolation);
+      const isAct = btn.dataset.interp === settings.interpolation;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', String(isAct));
     });
 
     // Tab 2 Color Profiles & Sliders
     els.colorGrid.querySelectorAll('.color-pill').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.color === settings.colorProfile);
+      const isAct = btn.dataset.color === settings.colorProfile;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', String(isAct));
     });
     const cpKey = 'cp_' + (settings.colorProfile === 'warm_night' ? 'warm' : settings.colorProfile) + '_desc';
     els.colorProfileDesc.textContent = I18n ? I18n.t(cpKey, lang) : '';
@@ -210,21 +290,34 @@
 
     els.rangeCas.value = casPct;
     els.valCas.textContent = casPct + '%';
+    setSliderTrackFill(els.rangeCas);
+
     els.rangeLine.value = linePct;
     els.valLine.textContent = linePct + '%';
+    setSliderTrackFill(els.rangeLine);
+
     els.rangeDering.value = deringPct;
     els.valDering.textContent = deringPct + '%';
+    setSliderTrackFill(els.rangeDering);
+
     els.rangeVibrance.value = vibPct;
     els.valVibrance.textContent = (vibPct > 0 ? '+' : '') + vibPct + '%';
+    setSliderTrackFill(els.rangeVibrance);
+
     const vigPct = Math.round((settings.vignette || 0) * 100);
-    if (els.rangeVignette) els.rangeVignette.value = vigPct;
+    if (els.rangeVignette) {
+      els.rangeVignette.value = vigPct;
+      setSliderTrackFill(els.rangeVignette);
+    }
     if (els.valVignette) els.valVignette.textContent = vigPct + '%';
     els.checkBlackFix.checked = Boolean(activeParams.blackLevelFix);
 
     // Tab 3 Language selector
     if (els.langRail) {
       els.langRail.querySelectorAll('.seg-btn').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.lang === (settings.language || 'auto'));
+        const isAct = btn.dataset.lang === (settings.language || 'auto');
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute('aria-pressed', String(isAct));
       });
     }
 
@@ -242,6 +335,7 @@
     const skipSecVal = settings.skipDuration || 85;
     if (els.rangeSkipDuration) {
       els.rangeSkipDuration.value = skipSecVal;
+      setSliderTrackFill(els.rangeSkipDuration);
     }
     if (els.valSkipDuration) {
       els.valSkipDuration.textContent = I18n
@@ -255,7 +349,9 @@
     // Tab 3 Whitelist
     els.wlModeRail.querySelectorAll('.seg-btn').forEach(btn => {
       const isOnly = btn.dataset.wl === 'only';
-      btn.classList.toggle('active', settings.whitelistEnabled === isOnly);
+      const isAct = settings.whitelistEnabled === isOnly;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', String(isAct));
     });
 
     if (activeTab && activeTab.url) {
@@ -271,7 +367,7 @@
 
   function renderWhitelistRows() {
     const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
-    els.wlList.innerHTML = '';
+    while (els.wlList.firstChild) els.wlList.removeChild(els.wlList.firstChild);
     if (!settings.whitelist || settings.whitelist.length === 0) {
       if (!els.wlStatus.dataset.pinnedMsg) {
         els.wlStatus.textContent = settings.whitelistEnabled
@@ -300,6 +396,7 @@
       delBtn.type = 'button';
       delBtn.className = 'wl-del';
       delBtn.title = lang === 'ru' ? 'Удалить' : 'Delete';
+      delBtn.setAttribute('aria-label', delBtn.title);
       delBtn.textContent = '×';
       delBtn.addEventListener('click', () => {
         persist({ whitelist: settings.whitelist.filter((_, i) => i !== idx) });
@@ -335,12 +432,47 @@
     }, 2200);
   }
 
+  function extractRecordedCombo(e) {
+    const parts = [];
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    if (e.metaKey) parts.push('Meta');
+
+    let k = '';
+    if (e.code && e.code.startsWith('Key')) {
+      k = e.code.slice(3).toUpperCase();
+    } else if (e.code && e.code.startsWith('Digit')) {
+      k = e.code.slice(5);
+    } else if (e.code && e.code.startsWith('F') && /^F\d+$/.test(e.code)) {
+      k = e.code;
+    } else if (e.code === 'Space' || e.key === ' ') {
+      k = 'Space';
+    } else {
+      const cyr = {
+        'й':'Q','ц':'W','у':'E','к':'R','е':'T','н':'Y','г':'U','ш':'I','щ':'O','з':'P',
+        'ф':'A','ы':'S','в':'D','а':'F','п':'G','р':'H','о':'J','л':'K','д':'L',
+        'я':'Z','ч':'X','с':'C','м':'V','и':'B','т':'N','ь':'M'
+      };
+      const raw = (e.key || '').toLowerCase();
+      k = cyr[raw] || (e.key && e.key.length === 1 ? e.key.toUpperCase() : e.key);
+    }
+
+    if (!k || ['Control', 'Alt', 'Shift', 'Meta'].includes(k)) return null;
+    parts.push(k);
+    return parts.join('+');
+  }
+
   function bindEvents() {
     // Tabs
     els.tabBtns.forEach(btn => {
       btn.addEventListener('click', () => {
         const target = btn.dataset.tab;
-        els.tabBtns.forEach(b => b.classList.toggle('active', b === btn));
+        els.tabBtns.forEach(b => {
+          const isAct = b === btn;
+          b.classList.toggle('active', isAct);
+          b.setAttribute('aria-selected', String(isAct));
+        });
         els.tabPanes.forEach(p => p.classList.toggle('active', p.id === 'tab-' + target));
       });
     });
@@ -417,7 +549,7 @@
         const base = settings.mode === 'custom'
           ? settings.customParams
           : ((Config.ENHANCEMENT_MODES[settings.mode] || {}).params || settings.customParams);
-        persist({
+        persistSliderDebounced({
           mode: 'custom',
           customParams: { ...base, [key]: Number(el.value) / scale }
         });
@@ -431,7 +563,7 @@
 
     if (els.rangeVignette) {
       els.rangeVignette.addEventListener('input', () => {
-        persist({ vignette: Number(els.rangeVignette.value) / 100 });
+        persistSliderDebounced({ vignette: Number(els.rangeVignette.value) / 100 });
       });
     }
 
@@ -483,37 +615,12 @@
       els.hotkeyScreenshotInput.addEventListener('keydown', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const parts = [];
-        if (e.ctrlKey) parts.push('Ctrl');
-        if (e.altKey) parts.push('Alt');
-        if (e.shiftKey) parts.push('Shift');
-        if (e.metaKey) parts.push('Meta');
-        
-        let k = '';
-        if (e.code && e.code.startsWith('Key')) {
-          k = e.code.slice(3).toUpperCase();
-        } else if (e.code && e.code.startsWith('Digit')) {
-          k = e.code.slice(5);
-        } else if (e.code && e.code.startsWith('F') && /^F\d+$/.test(e.code)) {
-          k = e.code;
-        } else if (e.code === 'Space' || e.key === ' ') {
-          k = 'Space';
-        } else {
-          const cyr = {
-            'й':'Q','ц':'W','у':'E','к':'R','е':'T','н':'Y','г':'U','ш':'I','щ':'O','з':'P',
-            'ф':'A','ы':'S','в':'D','а':'F','п':'G','р':'H','о':'J','л':'K','д':'L',
-            'я':'Z','ч':'X','с':'C','м':'V','и':'B','т':'N','ь':'M'
-          };
-          const raw = (e.key || '').toLowerCase();
-          k = cyr[raw] || (e.key && e.key.length === 1 ? e.key.toUpperCase() : e.key);
-        }
-
-        if (!k || ['Control', 'Alt', 'Shift', 'Meta'].includes(k)) return;
-        parts.push(k);
-        const combo = parts.join('+');
+        const combo = extractRecordedCombo(e);
+        if (!combo) return;
         if (combo.toLowerCase() === (settings.hotkeySkip || 'Alt+X').toLowerCase()) {
           const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
           if (els.hotkeyHint) {
+            els.hotkeyHint.classList.add('is-error');
             els.hotkeyHint.textContent = lang === 'ru'
               ? 'Конфликт: эта комбинация уже назначена на пропуск опенинга!'
               : 'Conflict: combination already assigned to skip opening!';
@@ -521,6 +628,9 @@
           els.hotkeyScreenshotInput.blur();
           return;
         }
+        clearHotkeyConflict(els.hotkeyHint, 'hotkeyHint',
+          'Кликните и нажмите нужные клавиши (по умолчанию Alt+S)',
+          'Click and press keys to customize (default: Alt+S)');
         persist({ hotkeyScreenshot: combo });
         els.hotkeyScreenshotInput.value = combo;
         els.hotkeyScreenshotInput.blur();
@@ -532,12 +642,16 @@
         if ((settings.hotkeySkip || '').toLowerCase() === 'alt+s') {
           const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
           if (els.hotkeyHint) {
+            els.hotkeyHint.classList.add('is-error');
             els.hotkeyHint.textContent = lang === 'ru'
               ? 'Конфликт: Alt+S уже назначен на пропуск опенинга!'
               : 'Conflict: Alt+S is already assigned to skip opening!';
           }
           return;
         }
+        clearHotkeyConflict(els.hotkeyHint, 'hotkeyHint',
+          'Кликните и нажмите нужные клавиши (по умолчанию Alt+S)',
+          'Click and press keys to customize (default: Alt+S)');
         persist({ hotkeyScreenshot: 'Alt+S' });
       });
     }
@@ -552,6 +666,7 @@
     if (els.rangeSkipDuration) {
       els.rangeSkipDuration.addEventListener('input', () => {
         const val = Number(els.rangeSkipDuration.value);
+        setSliderTrackFill(els.rangeSkipDuration);
         const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
         if (els.valSkipDuration) {
           els.valSkipDuration.textContent = I18n
@@ -579,37 +694,12 @@
       els.hotkeySkipInput.addEventListener('keydown', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const parts = [];
-        if (e.ctrlKey) parts.push('Ctrl');
-        if (e.altKey) parts.push('Alt');
-        if (e.shiftKey) parts.push('Shift');
-        if (e.metaKey) parts.push('Meta');
-
-        let k = '';
-        if (e.code && e.code.startsWith('Key')) {
-          k = e.code.slice(3).toUpperCase();
-        } else if (e.code && e.code.startsWith('Digit')) {
-          k = e.code.slice(5);
-        } else if (e.code && e.code.startsWith('F') && /^F\d+$/.test(e.code)) {
-          k = e.code;
-        } else if (e.code === 'Space' || e.key === ' ') {
-          k = 'Space';
-        } else {
-          const cyr = {
-            'й':'Q','ц':'W','у':'E','к':'R','е':'T','н':'Y','г':'U','ш':'I','щ':'O','з':'P',
-            'ф':'A','ы':'S','в':'D','а':'F','п':'G','р':'H','о':'J','л':'K','д':'L',
-            'я':'Z','ч':'X','с':'C','м':'V','и':'B','т':'N','ь':'M'
-          };
-          const raw = (e.key || '').toLowerCase();
-          k = cyr[raw] || (e.key && e.key.length === 1 ? e.key.toUpperCase() : e.key);
-        }
-
-        if (!k || ['Control', 'Alt', 'Shift', 'Meta'].includes(k)) return;
-        parts.push(k);
-        const combo = parts.join('+');
+        const combo = extractRecordedCombo(e);
+        if (!combo) return;
         if (combo.toLowerCase() === (settings.hotkeyScreenshot || 'Alt+S').toLowerCase()) {
           const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
           if (els.hotkeySkipHint) {
+            els.hotkeySkipHint.classList.add('is-error');
             els.hotkeySkipHint.textContent = lang === 'ru'
               ? 'Конфликт: эта комбинация уже назначена на скриншот!'
               : 'Conflict: combination already assigned to screenshot!';
@@ -617,6 +707,9 @@
           els.hotkeySkipInput.blur();
           return;
         }
+        clearHotkeyConflict(els.hotkeySkipHint, 'hotkeySkipHint',
+          'Кликните и нажмите нужные клавиши (по умолчанию Alt+X)',
+          'Click and press keys (default: Alt+X)');
         persist({ hotkeySkip: combo });
         els.hotkeySkipInput.value = combo;
         els.hotkeySkipInput.blur();
@@ -628,12 +721,16 @@
         if ((settings.hotkeyScreenshot || '').toLowerCase() === 'alt+x') {
           const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
           if (els.hotkeySkipHint) {
+            els.hotkeySkipHint.classList.add('is-error');
             els.hotkeySkipHint.textContent = lang === 'ru'
               ? 'Конфликт: Alt+X уже назначен на скриншот!'
               : 'Conflict: Alt+X is already assigned to screenshot!';
           }
           return;
         }
+        clearHotkeyConflict(els.hotkeySkipHint, 'hotkeySkipHint',
+          'Кликните и нажмите нужные клавиши (по умолчанию Alt+X)',
+          'Click and press keys (default: Alt+X)');
         persist({ hotkeySkip: 'Alt+X' });
       });
     }
@@ -657,26 +754,49 @@
     });
   }
 
+  function renderTelemetryResponse(resp) {
+    const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
+    if (!resp || (!resp.telemetry && !resp.drmProtected)) {
+      els.telemetryDot.classList.remove('live', 'warn');
+      els.telemetryText.textContent = I18n ? I18n.t('telemetryNoVideo', lang) : 'Видео на вкладке не обнаружено';
+      return;
+    }
+    if (resp.drmProtected || (resp.telemetry && resp.telemetry.drmProtected)) {
+      els.telemetryDot.classList.remove('live');
+      els.telemetryDot.classList.add('warn');
+      els.telemetryText.textContent = I18n ? I18n.t('telemetryDrm', lang) : 'Защищено DRM (Widevine)';
+      return;
+    }
+    const t = resp.telemetry;
+    if (t.corsBlocked) {
+      els.telemetryDot.classList.remove('live');
+      els.telemetryDot.classList.add('warn');
+      els.telemetryText.textContent = I18n ? I18n.t('telemetryCors', lang) : 'Ограничено DRM/CORS';
+      return;
+    }
+    els.telemetryDot.classList.remove('warn');
+    els.telemetryDot.classList.add('live');
+    const fpsStr = t.paused ? (I18n ? I18n.t('hudPause', lang) : 'Пауза') : `${t.outputFps} FPS`;
+    const modeObj = Config.ENHANCEMENT_MODES[t.mode];
+    const tag = modeObj && modeObj.tag ? ` · ${modeObj.tag}` : '';
+    const playerTag = (t.adapterName || resp.adapterName) ? `${t.adapterName || resp.adapterName} · ` : '';
+    els.telemetryText.textContent = `${playerTag}${t.srcWidth}x${t.srcHeight} -> ${t.outWidth}x${t.outHeight} · ${fpsStr}${tag}`;
+  }
+
   function pollTelemetry() {
     if (!hasChrome || !activeTab || !activeTab.id) return;
-    const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
-    chrome.tabs.sendMessage(activeTab.id, { type: 'GET_TELEMETRY' }, (resp) => {
-      if (chrome.runtime.lastError || !resp || !resp.telemetry) {
-        els.telemetryDot.classList.remove('live');
-        els.telemetryText.textContent = lang === 'ru' ? 'Видео на вкладке не обнаружено' : 'No video detected on tab';
+    chrome.runtime.sendMessage({ type: 'GET_TAB_TELEMETRY', tabId: activeTab.id }, (resp) => {
+      if (!chrome.runtime.lastError && resp) {
+        renderTelemetryResponse(resp);
         return;
       }
-      const t = resp.telemetry;
-      if (t.corsBlocked) {
-        els.telemetryDot.classList.remove('live');
-        els.telemetryText.textContent = lang === 'ru' ? 'Плеер ограничен DRM/CORS' : 'Player protected by DRM/CORS';
-        return;
-      }
-      els.telemetryDot.classList.add('live');
-      const fpsStr = t.paused ? (I18n ? I18n.t('hudPause', lang) : 'Пауза') : `${t.outputFps} FPS`;
-      const modeObj = Config.ENHANCEMENT_MODES[t.mode];
-      const tag = modeObj && modeObj.tag ? ` · ${modeObj.tag}` : '';
-      els.telemetryText.textContent = `${t.srcWidth}x${t.srcHeight} -> ${t.outWidth}x${t.outHeight} · ${fpsStr}${tag}`;
+      chrome.tabs.sendMessage(activeTab.id, { type: 'GET_TELEMETRY' }, (directResp) => {
+        if (chrome.runtime.lastError) {
+          renderTelemetryResponse(null);
+          return;
+        }
+        renderTelemetryResponse(directResp);
+      });
     });
   }
 

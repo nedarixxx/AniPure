@@ -6,11 +6,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const Config = require('../src/shared/config.js');
+const Players = require('../src/shared/players.js');
 const Shaders = require('../src/shared/shaders.js');
 const Models = require('../src/shaders/anime4k-models.js');
 const CnnRunner = require('../src/engine/cnn-runner.js');
 
-test('AniPure v0.3.0 Core & Anime4K CNN Unit Tests', async (t) => {
+test('AniPure v0.4.0 Core & Anime4K CNN Unit Tests', async (t) => {
   await t.test('TC-01: Manifest V3 structure, rules.json (CORS) and all files exist', () => {
     const rootDir = path.resolve(__dirname, '..');
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
@@ -219,5 +220,56 @@ test('AniPure v0.3.0 Core & Anime4K CNN Unit Tests', async (t) => {
     assert.equal(I18n.t('skipOsd', 'en', { sec: 85 }), '+85s');
     assert.ok(I18n.t('skipToggleTitle', 'ru').length > 0);
     assert.ok(I18n.t('skipToggleTitle', 'en').length > 0);
+  });
+
+  await t.test('TC-12: Priority 1 & 2 player adapters, YouTube Shorts, Twitch Live vs VOD, and iframe whitelist', () => {
+    const expectedIds = ['kodik', 'crunchyroll', 'aniboom', 'sibnet', 'playerjs', 'jwplayer', 'youtube', 'vk', 'twitch', 'rutube', 'dzen'];
+    const actualIds = Players.PLAYER_ADAPTERS.map(a => a.id);
+    for (const id of expectedIds) {
+      assert.ok(actualIds.includes(id), `Missing player adapter: ${id}`);
+    }
+
+    assert.equal(Players.detectPlayerAdapter('https://kodik.cc/seria/12345/abc/720p', null).id, 'kodik');
+    assert.equal(Players.detectPlayerAdapter('https://aniboom.one/embed/xyz', null).id, 'aniboom');
+    assert.equal(Players.detectPlayerAdapter('https://video.sibnet.ru/shell.php?videoid=123', null).id, 'sibnet');
+    assert.equal(Players.detectPlayerAdapter('https://www.crunchyroll.com/watch/G123', null).id, 'crunchyroll');
+    assert.equal(Players.detectPlayerAdapter('https://www.youtube.com/watch?v=jNQXAC9IVRw', null).id, 'youtube');
+    assert.equal(Players.detectPlayerAdapter('https://vkvideo.ru/video-1_2', null).id, 'vk');
+    assert.equal(Players.detectPlayerAdapter('https://www.twitch.tv/shroud', null).id, 'twitch');
+    assert.equal(Players.detectPlayerAdapter('https://rutube.ru/video/abc/', null).id, 'rutube');
+    assert.equal(Players.detectPlayerAdapter('https://dzen.ru/video/watch/123', null).id, 'dzen');
+
+    const yt = Players.detectPlayerAdapter('https://www.youtube.com/shorts/abc', null);
+    assert.equal(Players.isAdapterShorts(yt, 'https://www.youtube.com/shorts/abc', null), true);
+    assert.equal(Players.isAdapterShorts(yt, 'https://www.youtube.com/watch?v=abc', null), false);
+
+    const tw = Players.detectPlayerAdapter('https://www.twitch.tv/shroud', null);
+    assert.equal(Players.isAdapterLive(tw, 'https://www.twitch.tv/shroud', null, null), true);
+    assert.equal(Players.isAdapterLive(tw, 'https://www.twitch.tv/videos/123456', null, null), false);
+
+    // Iframe whitelist fallback: player is on kodik.cc, parent tab is animego.org
+    const animegoDom = Config.extractWhitelistEntry('https://animego.org/anime/frieren-123', 'domain');
+    assert.equal(Config.matchesWhitelist('https://kodik.cc/seria/123', true, [animegoDom]), false);
+    assert.equal(Config.matchesWhitelist('https://kodik.cc/seria/123', true, [animegoDom], ['https://animego.org/anime/frieren-123']), true);
+  });
+
+  await t.test('TC-13: Version 0.4.0 sync, TrustedHTML safety (no innerHTML in content.js), DNR rules & i18n parity', () => {
+    const rootDir = path.resolve(__dirname, '..');
+    const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.version, '0.4.0');
+    assert.equal(Config.APP_META.version, '0.4.0');
+
+    const contentSrc = fs.readFileSync(path.join(rootDir, 'src/content/content.js'), 'utf8');
+    assert.equal(/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(contentSrc), false, 'content.js must not use innerHTML (Trusted Types CSP on YouTube)');
+
+    const rules = JSON.parse(fs.readFileSync(path.join(rootDir, 'rules.json'), 'utf8'));
+    assert.ok(Array.isArray(rules[0].condition.excludedRequestDomains));
+    assert.ok(rules[0].condition.excludedRequestDomains.includes('youtube.com'));
+    assert.ok(rules[0].condition.excludedRequestDomains.includes('netflix.com'));
+
+    const I18n = require('../src/shared/i18n.js');
+    const ruKeys = Object.keys(I18n.TRANSLATIONS.ru).sort();
+    const enKeys = Object.keys(I18n.TRANSLATIONS.en).sort();
+    assert.deepEqual(ruKeys, enKeys);
   });
 });

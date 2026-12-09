@@ -3,14 +3,40 @@
 
   const Config = window.AniPureConfig || window.LumaScaleConfig;
   const I18n = window.AniPureI18n || window.LumaScaleI18n;
+  const Players = window.AniPurePlayers || null;
   const PipelineClass = window.WebGLVideoPipeline;
   if (!Config || !PipelineClass) return;
 
   let currentSettings = Config.mergeSettings(null);
   const attachedVideos = new Map(); // video -> controller
+  const knownShadowHosts = new Set(); // Elements confirmed to host open shadowRoots
+  let topTabUrl = '';
   let lastInteractedCtrl = null;
   let lastSkipTimestamp = 0;
   let lastReportedInteractionTime = 0;
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function createSvgIcon(width, height, viewBox, shapes, svgAttrs) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', String(width));
+    svg.setAttribute('height', String(height));
+    svg.setAttribute('viewBox', viewBox);
+    svg.setAttribute('aria-hidden', 'true');
+    if (svgAttrs) {
+      for (const [k, v] of Object.entries(svgAttrs)) {
+        svg.setAttribute(k, String(v));
+      }
+    }
+    for (const s of shapes) {
+      const el = document.createElementNS(SVG_NS, s.tag);
+      for (const [k, v] of Object.entries(s.attrs)) {
+        el.setAttribute(k, String(v));
+      }
+      svg.appendChild(el);
+    }
+    return svg;
+  }
 
   function markUserInteraction(ctrl) {
     lastInteractedCtrl = ctrl;
@@ -23,20 +49,66 @@
     }
   }
 
+  function notifyVideoDetected() {
+    if (!isExtensionContextValid()) return;
+    try {
+      chrome.runtime.sendMessage({ type: 'VIDEO_DETECTED' }).catch(() => {});
+    } catch (_) {}
+  }
+
   function isAllowedOnThisPage(settings) {
-    return Config.matchesWhitelist(window.location.href, settings.whitelistEnabled, settings.whitelist);
+    const extras = [];
+    if (window.self !== window.top) {
+      if (topTabUrl) extras.push(topTabUrl);
+      if (document.referrer) extras.push(document.referrer);
+    }
+    return Config.matchesWhitelist(window.location.href, settings.whitelistEnabled, settings.whitelist, extras);
+  }
+
+  function collectShadowHostsFromSubtree(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.shadowRoot) {
+      knownShadowHosts.add(node);
+    }
+    // Only inspect custom elements (tag contains '-') or explicit shadow hosts without querySelectorAll('*')
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+    let cur = walker.nextNode();
+    let visited = 0;
+    while (cur && visited < 4000) {
+      visited++;
+      if (cur.shadowRoot) {
+        knownShadowHosts.add(cur);
+      }
+      cur = walker.nextNode();
+    }
   }
 
   function findAllVideos(rootNode, result) {
     const out = result || [];
     if (!rootNode) return out;
     if (rootNode.querySelectorAll) {
-      rootNode.querySelectorAll('video').forEach(v => out.push(v));
-      rootNode.querySelectorAll('*').forEach(el => {
-        if (el.shadowRoot) {
-          findAllVideos(el.shadowRoot, out);
+      const vids = rootNode.querySelectorAll('video');
+      for (let i = 0; i < vids.length; i++) {
+        out.push(vids[i]);
+      }
+    }
+    // Descend only into tracked shadow roots instead of querySelectorAll('*') over the full DOM
+    if (rootNode === document) {
+      for (const host of knownShadowHosts) {
+        if (!host.isConnected || !host.shadowRoot) {
+          knownShadowHosts.delete(host);
+          continue;
         }
-      });
+        findAllVideos(host.shadowRoot, out);
+      }
+    } else if (rootNode.querySelectorAll) {
+      // Inside an already-small shadow root, check nested shadow hosts safely
+      const nested = rootNode.querySelectorAll('*');
+      for (let i = 0; i < nested.length; i++) {
+        if (nested[i].shadowRoot) {
+          findAllVideos(nested[i].shadowRoot, out);
+        }
+      }
     }
     return out;
   }
@@ -45,7 +117,12 @@
     constructor(video) {
       this.video = video;
       this.host = video.parentElement;
-      this.playerRoot = video.closest('.html5-video-player, [class*="player"], .video-js') || this.host;
+      this.adapter = Players ? Players.detectPlayerAdapter(window.location.href, video) : null;
+      this.playerRoot = Players
+        ? Players.resolvePlayerRoot(video, this.adapter)
+        : (video.closest('.html5-video-player, [class*="player"], .video-js') || this.host);
+      this.overlayRoot = this.playerRoot || this.host;
+
       this.pipeline = null;
       this.canvas = null;
       this.controlsEl = null;
@@ -55,10 +132,13 @@
       this.splitRightLabel = null;
       this.toastEl = null;
       this.resizeObserver = null;
+      this.videoStyleObserver = null;
       this.lastTelemetry = null;
       this.active = false;
       this.playerActive = false;
       this.corsWarned = false;
+      this.drmWarned = false;
+      this.drmProtected = Boolean(video && video.mediaKeys);
       this.skipBtn = null;
       this.osdBadge = null;
       this._osdTimer = null;
@@ -69,15 +149,22 @@
       this._isPointerOverSkip = false;
       this._isPointerInSkipHotspot = false;
       this._isCompact = false;
+      this._controlsTopOffset = 12;
       this._lastPointerX = null;
       this._lastPointerY = null;
       this._moveTargets = [];
+      this._boundHandlePlayerMove = null;
+      this._boundHandlePlayerLeave = null;
       this._boundDocMove = null;
       this._boundDocLeave = null;
       this._boundWinBlur = null;
+      this._boundWinResize = null;
       this._boundVisChange = null;
+      this._boundFsChange = null;
+      this._boundYtNav = null;
       this._boundWindowMove = null;
       this._boundWindowUp = null;
+      this._videoListeners = [];
 
       if (!this.host) return;
 
@@ -87,82 +174,119 @@
       }
       this.host.classList.add('anipure-host', 'lumascale-host');
 
-      if (this.playerRoot && this.playerRoot !== this.host) {
-        const rootStyle = window.getComputedStyle(this.playerRoot);
+      if (this.overlayRoot && this.overlayRoot !== this.host) {
+        const rootStyle = window.getComputedStyle(this.overlayRoot);
         if (rootStyle.position === 'static') {
-          this.playerRoot.style.position = 'relative';
+          this.overlayRoot.style.position = 'relative';
         }
       }
 
       this._createElements();
       this._bindEvents();
       this.applySettings(currentSettings);
+      notifyVideoDetected();
+    }
+
+    _onVideo(eventName, handler, opts) {
+      if (!this.video) return;
+      this.video.addEventListener(eventName, handler, opts);
+      this._videoListeners.push({ eventName, handler, opts });
     }
 
     _createElements() {
+      // Built strictly with DOM APIs (no innerHTML) to satisfy YouTube Trusted Types CSP
       this.canvas = document.createElement('canvas');
       this.canvas.className = 'anipure-canvas lumascale-canvas ls-hidden';
+      if (this.adapter && this.adapter.keepBelowSubtitles) {
+        this.canvas.classList.add('ls-sub-safe');
+      }
       if (this.video.nextSibling) {
         this.host.insertBefore(this.canvas, this.video.nextSibling);
       } else {
         this.host.appendChild(this.canvas);
       }
 
-      // Overlay controls on player
       const lang = I18n ? I18n.resolveLanguage(currentSettings.language) : 'ru';
+      const rootEl = this.overlayRoot || this.host;
+
+      // Overlay controls on player
       this.controlsEl = document.createElement('div');
       this.controlsEl.className = 'anipure-overlay-controls lumascale-overlay-controls';
-      this.controlsEl.innerHTML = `
-        <button type="button" class="anipure-pill-btn lumascale-pill-btn" data-act="toggle" title="${I18n ? I18n.t('playerToggleTitle', lang) : 'Включить или выключить улучшение'}">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
-            <path d="M2 14V2h4M14 2v4M14 2h-4M6 10l8-8"/>
-          </svg>
-          <span class="ls-toggle-text">${I18n ? I18n.t('playerOff', lang) : 'AniPure: ВЫКЛ'}</span>
-        </button>
-        <button type="button" class="anipure-pill-btn lumascale-pill-btn ls-hidden" data-act="split" title="${I18n ? I18n.t('playerSplitTitle', lang) : 'Сравнение До / После'}">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
-            <rect x="2" y="3" width="12" height="10" rx="1.5"/>
-            <line x1="8" y1="3" x2="8" y2="13"/>
-          </svg>
-          <span class="ls-split-text">${I18n ? I18n.t('splitBtn', lang) : 'До / После'}</span>
-        </button>
-        <button type="button" class="anipure-pill-btn lumascale-pill-btn ls-hidden" data-act="screenshot" title="${I18n ? I18n.t('screenshotTitle', lang, { key: currentSettings.hotkeyScreenshot || 'Alt+S' }) : 'Чистый 4K/2K скриншот'}">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
-            <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h1.5l1-1.5h3l1 1.5H12a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H4a1.5 1.5 0 0 1-1.5-1.5v-6z"/>
-            <circle cx="8" cy="8.5" r="2.5"/>
-          </svg>
-          <span class="ls-shot-text">${I18n ? I18n.t('screenshotBtn', lang) : 'Снимок'}</span>
-        </button>
-      `;
-      (this.playerRoot || this.host).appendChild(this.controlsEl);
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'anipure-pill-btn lumascale-pill-btn';
+      toggleBtn.dataset.act = 'toggle';
+      toggleBtn.title = I18n ? I18n.t('playerToggleTitle', lang) : 'Включить или выключить улучшение';
+      toggleBtn.appendChild(createSvgIcon(12, 12, '0 0 16 16', [
+        { tag: 'path', attrs: { d: 'M2 14V2h4M14 2v4M14 2h-4M6 10l8-8' } }
+      ], { fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7' }));
+      const toggleSpan = document.createElement('span');
+      toggleSpan.className = 'ls-toggle-text';
+      toggleSpan.textContent = I18n ? I18n.t('playerOff', lang) : 'AniPure: ВЫКЛ';
+      toggleBtn.appendChild(toggleSpan);
+      this.controlsEl.appendChild(toggleBtn);
+
+      const splitBtn = document.createElement('button');
+      splitBtn.type = 'button';
+      splitBtn.className = 'anipure-pill-btn lumascale-pill-btn ls-hidden';
+      splitBtn.dataset.act = 'split';
+      splitBtn.title = I18n ? I18n.t('playerSplitTitle', lang) : 'Сравнение До / После';
+      splitBtn.appendChild(createSvgIcon(12, 12, '0 0 16 16', [
+        { tag: 'rect', attrs: { x: '2', y: '3', width: '12', height: '10', rx: '1.5' } },
+        { tag: 'line', attrs: { x1: '8', y1: '3', x2: '8', y2: '13' } }
+      ], { fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' }));
+      const splitSpan = document.createElement('span');
+      splitSpan.className = 'ls-split-text';
+      splitSpan.textContent = I18n ? I18n.t('splitBtn', lang) : 'До / После';
+      splitBtn.appendChild(splitSpan);
+      this.controlsEl.appendChild(splitBtn);
+
+      const shotBtn = document.createElement('button');
+      shotBtn.type = 'button';
+      shotBtn.className = 'anipure-pill-btn lumascale-pill-btn ls-hidden';
+      shotBtn.dataset.act = 'screenshot';
+      shotBtn.title = I18n
+        ? I18n.t('screenshotTitle', lang, { key: currentSettings.hotkeyScreenshot || 'Alt+S' })
+        : 'Чистый 4K/2K скриншот';
+      shotBtn.appendChild(createSvgIcon(12, 12, '0 0 16 16', [
+        { tag: 'path', attrs: { d: 'M2.5 5.5A1.5 1.5 0 0 1 4 4h1.5l1-1.5h3l1 1.5H12a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H4a1.5 1.5 0 0 1-1.5-1.5v-6z' } },
+        { tag: 'circle', attrs: { cx: '8', cy: '8.5', r: '2.5' } }
+      ], { fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' }));
+      const shotSpan = document.createElement('span');
+      shotSpan.className = 'ls-shot-text';
+      shotSpan.textContent = I18n ? I18n.t('screenshotBtn', lang) : 'Снимок';
+      shotBtn.appendChild(shotSpan);
+      this.controlsEl.appendChild(shotBtn);
+
+      rootEl.appendChild(this.controlsEl);
 
       this.hudEl = document.createElement('div');
       this.hudEl.className = 'anipure-hud lumascale-hud ls-hidden';
-      (this.playerRoot || this.host).appendChild(this.hudEl);
+      rootEl.appendChild(this.hudEl);
 
-      // Draggable split-screen divider (strictly hidden unless splitScreen is ON)
+      // Draggable split-screen divider mounted on overlayRoot (safe when video.parentElement height === 0 on YouTube)
       this.splitHandleEl = document.createElement('div');
       this.splitHandleEl.className = 'anipure-split-handle lumascale-split-handle ls-hidden';
-      this.splitHandleEl.innerHTML = `
-        <div class="anipure-split-knob lumascale-split-knob">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path d="M5 4L2 8l3 4M11 4l3 4-3 4"/>
-          </svg>
-        </div>
-      `;
-      this.host.appendChild(this.splitHandleEl);
+      const splitKnob = document.createElement('div');
+      splitKnob.className = 'anipure-split-knob lumascale-split-knob';
+      splitKnob.appendChild(createSvgIcon(12, 12, '0 0 16 16', [
+        { tag: 'path', attrs: { d: 'M5 4L2 8l3 4M11 4l3 4-3 4' } }
+      ], { fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8' }));
+      this.splitHandleEl.appendChild(splitKnob);
+      rootEl.appendChild(this.splitHandleEl);
 
       this.splitLeftLabel = document.createElement('div');
       this.splitLeftLabel.className = 'anipure-split-label lumascale-split-label ls-hidden';
       this.splitLeftLabel.textContent = I18n ? I18n.t('origLabel', lang) : 'Оригинал 720p';
       this.splitLeftLabel.style.left = '12px';
-      this.host.appendChild(this.splitLeftLabel);
+      rootEl.appendChild(this.splitLeftLabel);
 
       this.splitRightLabel = document.createElement('div');
       this.splitRightLabel.className = 'anipure-split-label lumascale-split-label ls-hidden';
       this.splitRightLabel.textContent = 'AniPure';
       this.splitRightLabel.style.right = '12px';
-      this.host.appendChild(this.splitRightLabel);
+      rootEl.appendChild(this.splitRightLabel);
 
       // Skip opening / ending button (vertically centered, horizontally on the right)
       const skipSec = currentSettings.skipDuration || 85;
@@ -173,28 +297,19 @@
       this.skipBtn.title = I18n
         ? I18n.t('skipBtnTitle', lang, { sec: skipSec, key: skipHotkey })
         : `Пропустить опенинг / эндинг (${skipSec} сек) [${skipHotkey}]`;
-
-      const skipSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      skipSvg.setAttribute('width', '13');
-      skipSvg.setAttribute('height', '13');
-      skipSvg.setAttribute('viewBox', '0 0 16 16');
-      skipSvg.setAttribute('fill', 'currentColor');
-      const skipPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      skipPath.setAttribute('d', 'M2 3.5l6 4.5-6 4.5V3.5zm7 0l6 4.5-6 4.5V3.5z');
-      skipSvg.appendChild(skipPath);
-      this.skipBtn.appendChild(skipSvg);
-
+      this.skipBtn.appendChild(createSvgIcon(13, 13, '0 0 16 16', [
+        { tag: 'path', attrs: { d: 'M2 3.5l6 4.5-6 4.5V3.5zm7 0l6 4.5-6 4.5V3.5z' } }
+      ], { fill: 'currentColor' }));
       const skipTextSpan = document.createElement('span');
       skipTextSpan.className = 'ls-skip-text';
       skipTextSpan.textContent = I18n ? I18n.t('skipBtn', lang, { sec: skipSec }) : `Пропуск (${skipSec} сек)`;
       this.skipBtn.appendChild(skipTextSpan);
-
-      (this.playerRoot || this.host).appendChild(this.skipBtn);
+      rootEl.appendChild(this.skipBtn);
 
       // OSD Feedback Badge
       this.osdBadge = document.createElement('div');
       this.osdBadge.className = 'anipure-osd-badge lumascale-osd-badge ls-hidden';
-      (this.playerRoot || this.host).appendChild(this.osdBadge);
+      rootEl.appendChild(this.osdBadge);
     }
 
     _bindEvents() {
@@ -217,6 +332,12 @@
         e.stopPropagation();
         e.preventDefault();
         if (typeof toggleBtn.blur === 'function') toggleBtn.blur();
+        if (this.video && this.video.mediaKeys) {
+          this.drmProtected = true;
+          const lang = I18n ? I18n.resolveLanguage(currentSettings.language) : 'ru';
+          this._showToast(I18n ? I18n.t('toastDrm', lang) : 'AniPure: поток защищён DRM (Widevine)');
+          return;
+        }
         this.playerActive = !this.playerActive;
         this._updatePlayerState();
         if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
@@ -259,7 +380,7 @@
           e.preventDefault();
           if (typeof this.skipBtn.blur === 'function') this.skipBtn.blur();
           this.skipOpening();
-          if (!this._isLiveStream() && currentSettings.skipOpEnabled) {
+          if (!this._isSkipBlocked() && currentSettings.skipOpEnabled) {
             this.skipBtn.classList.add('ls-visible');
             this._scheduleHideSkip(1000);
           }
@@ -270,7 +391,7 @@
           this._updatePointerCoords(e);
           this._isPointerOverSkip = true;
           this._cancelSkipHideTimer();
-          if (!this._isLiveStream() && currentSettings.skipOpEnabled) {
+          if (!this._isSkipBlocked() && currentSettings.skipOpEnabled) {
             this.skipBtn.classList.add('ls-visible');
           }
         });
@@ -280,13 +401,14 @@
           e.stopPropagation();
           this._isPointerOverSkip = true;
           this._cancelSkipHideTimer();
-          if (!this._isLiveStream() && currentSettings.skipOpEnabled) {
+          if (!this._isSkipBlocked() && currentSettings.skipOpEnabled) {
             this.skipBtn.classList.add('ls-visible');
           }
         });
         this.skipBtn.addEventListener('mouseleave', (e) => {
           this._updatePointerCoords(e);
           this._isPointerOverSkip = false;
+          this._isPointerInSkipHotspot = false;
           this._checkSkipLeave();
         });
       }
@@ -321,47 +443,98 @@
       window.addEventListener('mousemove', this._boundWindowMove);
       window.addEventListener('mouseup', this._boundWindowUp);
 
-      // Sync canvas geometry whenever video resizes or enters fullscreen
+      // Sync canvas geometry whenever video resizes or shifts inline style (e.g. YouTube top: -491px -> 0px)
       if (typeof ResizeObserver !== 'undefined') {
         this.resizeObserver = new ResizeObserver(() => this._syncGeometry());
         this.resizeObserver.observe(this.video);
         this.resizeObserver.observe(this.host);
-        if (this.playerRoot && this.playerRoot !== this.host) {
-          this.resizeObserver.observe(this.playerRoot);
+        if (this.overlayRoot && this.overlayRoot !== this.host) {
+          this.resizeObserver.observe(this.overlayRoot);
         }
       }
 
-      this.video.addEventListener('loadedmetadata', () => {
+      if (typeof MutationObserver !== 'undefined' && ((this.adapter && this.adapter.observeVideoStyle) || this.video.classList.contains('html5-main-video'))) {
+        this.videoStyleObserver = new MutationObserver(() => {
+          this._syncGeometry();
+          this._updateSkipAvailability();
+        });
+        this.videoStyleObserver.observe(this.video, { attributes: true, attributeFilter: ['style', 'class'] });
+      }
+
+      this._onVideo('loadedmetadata', () => {
+        this.drmProtected = Boolean(this.video && this.video.mediaKeys);
         this._syncGeometry();
         this._updateSkipAvailability();
       });
-      this.video.addEventListener('durationchange', () => {
+      this._onVideo('loadeddata', () => {
+        this._syncGeometry();
         this._updateSkipAvailability();
       });
-      this.video.addEventListener('emptied', () => {
+      this._onVideo('playing', () => {
+        this._syncGeometry();
         this._updateSkipAvailability();
       });
-      this.video.addEventListener('play', () => {
+      this._onVideo('durationchange', () => {
+        this._updateSkipAvailability();
+      });
+      this._onVideo('emptied', () => {
+        this.corsWarned = false;
+        this.drmWarned = false;
+        this.drmProtected = Boolean(this.video && this.video.mediaKeys);
+        if (this.pipeline) {
+          this.pipeline.resetFrame();
+        }
+        this._updateSkipAvailability();
+      });
+      this._onVideo('encrypted', () => {
+        this.drmProtected = true;
+        if (this.canvas) this.canvas.classList.add('ls-hidden');
+        if (this.pipeline) this.pipeline.drmProtected = true;
+      });
+      this._onVideo('play', () => {
         this._syncGeometry();
         this._updateSkipAvailability();
         if (this.active && this.pipeline) this.pipeline.start();
       });
-      this.video.addEventListener('seeked', () => {
+      this._onVideo('seeked', () => {
         if (this.active && this.pipeline) {
           this.pipeline.refreshCurrentFrame();
         }
       });
-      this.video.addEventListener('enterpictureinpicture', () => {
+      this._onVideo('enterpictureinpicture', () => {
         this._forceHideAllOverlays();
       });
-      this.video.addEventListener('leavepictureinpicture', () => {
+      this._onVideo('leavepictureinpicture', () => {
+        this._forceHideAllOverlays(true, 600);
         setTimeout(() => this._syncGeometry(), 60);
       });
-      document.addEventListener('fullscreenchange', () => {
-        setTimeout(() => this._syncGeometry(), 80);
-      });
 
-      // Direct hover on controls: stays visible while hovering, cancels its hide timer
+      this._boundFsChange = () => {
+        this._forceHideAllOverlays(true, 450);
+        setTimeout(() => this._syncGeometry(), 80);
+        setTimeout(() => this._syncGeometry(), 250);
+      };
+      document.addEventListener('fullscreenchange', this._boundFsChange);
+      document.addEventListener('webkitfullscreenchange', this._boundFsChange);
+
+      this._boundWinResize = () => {
+        this._syncGeometry();
+      };
+      window.addEventListener('resize', this._boundWinResize, { passive: true });
+
+      this._boundYtNav = () => {
+        this.corsWarned = false;
+        this.drmWarned = false;
+        this.drmProtected = Boolean(this.video && this.video.mediaKeys);
+        if (this.pipeline) this.pipeline.resetFrame();
+        setTimeout(() => {
+          this._syncGeometry();
+          this._updateSkipAvailability();
+        }, 120);
+      };
+      window.addEventListener('yt-navigate-finish', this._boundYtNav);
+
+      // Direct hover on controls: stays visible only while pointer is over controls
       this.controlsEl.addEventListener('mouseenter', (e) => {
         markUserInteraction(this);
         this._updatePointerCoords(e);
@@ -380,12 +553,13 @@
       this.controlsEl.addEventListener('mouseleave', (e) => {
         this._updatePointerCoords(e);
         this._isPointerOverControls = false;
+        this._isPointerInHotspot = false;
         this._checkControlsLeave();
       });
 
       // Corner / miniplayer trigger detection on player:
-      // Controls and Skip button track their own hotspots and hide reliably after 1s of leaving.
-      const handlePlayerMove = (e) => {
+      // Hotspots wake the button and start an auto-hide timer; only direct button hover pins it.
+      this._boundHandlePlayerMove = (e) => {
         markUserInteraction(this);
         this._updatePointerCoords(e);
         this._updateCompactMode();
@@ -395,33 +569,36 @@
         const rect = root.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
 
-        // Reconcile stuck hover flags when controls shrink or pointer jumped away
         this._isPointerOverControls = this._isElementHovered(this.controlsEl);
         this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
 
         const { inControlsZone, inSkipZone } = this._getHotspotZones(rect, e.clientX, e.clientY);
+        this._isPointerInHotspot = inControlsZone;
+        this._isPointerInSkipHotspot = inSkipZone;
 
-        if (this._isPointerOverControls || inControlsZone) {
-          this._isPointerInHotspot = inControlsZone;
+        if (this._isPointerOverControls) {
           this._cancelControlsHideTimer();
           if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
-        } else if (this._isPointerInHotspot || (this.controlsEl && this.controlsEl.classList.contains('ls-visible'))) {
-          this._isPointerInHotspot = false;
+        } else if (inControlsZone) {
+          if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
+          this._scheduleHideControls(1000);
+        } else if (this.controlsEl && this.controlsEl.classList.contains('ls-visible')) {
           this._checkControlsLeave();
         }
 
-        const canSkip = currentSettings.skipOpEnabled && !this._isLiveStream();
-        if (canSkip && (this._isPointerOverSkip || inSkipZone)) {
-          this._isPointerInSkipHotspot = inSkipZone;
+        const canSkip = currentSettings.skipOpEnabled && !this._isSkipBlocked();
+        if (canSkip && this._isPointerOverSkip) {
           this._cancelSkipHideTimer();
           if (this.skipBtn) this.skipBtn.classList.add('ls-visible');
-        } else if (this._isPointerInSkipHotspot || (this.skipBtn && this.skipBtn.classList.contains('ls-visible'))) {
-          this._isPointerInSkipHotspot = false;
+        } else if (canSkip && inSkipZone) {
+          if (this.skipBtn) this.skipBtn.classList.add('ls-visible');
+          this._scheduleHideSkip(1000);
+        } else if (this.skipBtn && this.skipBtn.classList.contains('ls-visible')) {
           this._checkSkipLeave();
         }
       };
 
-      const handlePlayerLeave = () => {
+      this._boundHandlePlayerLeave = () => {
         this._lastPointerX = null;
         this._lastPointerY = null;
         this._isPointerOverControls = false;
@@ -432,16 +609,15 @@
         this._checkSkipLeave();
       };
 
-      const targets = new Set([this.playerRoot, this.host].filter(Boolean));
+      const targets = new Set([this.overlayRoot, this.host].filter(Boolean));
       this._moveTargets = Array.from(targets);
       this._moveTargets.forEach(el => {
-        el.addEventListener('mousemove', handlePlayerMove, { passive: true });
-        el.addEventListener('pointermove', handlePlayerMove, { passive: true });
-        el.addEventListener('mouseleave', handlePlayerLeave, { passive: true });
+        el.addEventListener('mousemove', this._boundHandlePlayerMove, { passive: true });
+        el.addEventListener('pointermove', this._boundHandlePlayerMove, { passive: true });
+        el.addEventListener('mouseleave', this._boundHandlePlayerLeave, { passive: true });
       });
 
-      // Fallback document-level observer: only runs work when an overlay is visible,
-      // catching cases where playerRoot mouseleave was swallowed by site overlays or iframes.
+      // Fallback document-level observer: only runs work when an overlay is visible
       this._boundDocMove = (e) => {
         const ctrlVis = this.controlsEl && this.controlsEl.classList.contains('ls-visible');
         const skipVis = this.skipBtn && this.skipBtn.classList.contains('ls-visible');
@@ -452,13 +628,21 @@
         const rect = root ? root.getBoundingClientRect() : null;
         const inRoot = rect && e.clientX >= rect.left && e.clientX <= rect.right &&
                        e.clientY >= rect.top && e.clientY <= rect.bottom;
+        this._isPointerOverControls = this._isElementHovered(this.controlsEl);
+        this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
+
         if (!inRoot) {
-          this._isPointerOverControls = this._isElementHovered(this.controlsEl);
-          this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
           this._isPointerInHotspot = false;
           this._isPointerInSkipHotspot = false;
-          if (!this._isPointerOverControls) this._checkControlsLeave();
-          if (!this._isPointerOverSkip) this._checkSkipLeave();
+          if (ctrlVis && !this._isPointerOverControls) this._checkControlsLeave();
+          if (skipVis && !this._isPointerOverSkip) this._checkSkipLeave();
+        } else {
+          if (ctrlVis && !this._isPointerOverControls && !this._controlsHideTimer) {
+            this._scheduleHideControls(1000);
+          }
+          if (skipVis && !this._isPointerOverSkip && !this._skipHideTimer) {
+            this._scheduleHideSkip(1000);
+          }
         }
       };
 
@@ -488,7 +672,7 @@
     }
 
     _getEffectiveRoot() {
-      const root = this.playerRoot || this.host;
+      const root = this.overlayRoot || this.host;
       if (root) {
         const r = root.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) return root;
@@ -521,26 +705,26 @@
         return { inControlsZone: false, inSkipZone: false };
       }
       if (this._isCompact) {
-        // In miniplayer / PiP mode, controls live at top-center (leaving top-left expand & top-right close free)
         const marginX = Math.min(48, Math.max(36, rect.width * 0.14));
         const inControlsZone = (x >= rect.left + marginX) &&
                                (x <= rect.right - marginX) &&
                                (y >= rect.top - 4) &&
                                (y <= rect.top + 48);
-        const inSkipZone = (x >= rect.right - Math.min(rect.width * 0.45, 160)) &&
+        const inSkipZone = (x >= rect.right - Math.min(rect.width * 0.40, 140)) &&
                            (x <= rect.right + 10) &&
-                           (y >= rect.bottom - 94) &&
-                           (y <= rect.bottom - 18);
+                           (y >= rect.bottom - 90) &&
+                           (y <= rect.bottom - 22);
         return { inControlsZone, inSkipZone };
       }
-      const inControlsZone = (x >= rect.right - 250) &&
+      const topOff = this._controlsTopOffset || 12;
+      const inControlsZone = (x >= rect.right - 220) &&
                              (x <= rect.right + 10) &&
-                             (y >= rect.top - 10) &&
-                             (y <= rect.top + 60);
-      const inSkipZone = (x >= rect.right - 180) &&
+                             (y >= rect.top - 8) &&
+                             (y <= rect.top + topOff + 42);
+      const inSkipZone = (x >= rect.right - 135) &&
                          (x <= rect.right + 10) &&
-                         (y >= rect.top + rect.height * 0.30) &&
-                         (y <= rect.top + rect.height * 0.70);
+                         (y >= rect.top + rect.height * 0.40) &&
+                         (y <= rect.top + rect.height * 0.60);
       return { inControlsZone, inSkipZone };
     }
 
@@ -554,12 +738,12 @@
       } else {
         this._isPointerInHotspot = false;
       }
-      if (!this._isPointerOverControls && !this._isPointerInHotspot) {
+      if (!this._isPointerOverControls) {
         this._scheduleHideControls(1000);
       }
     }
 
-    _forceHideAllOverlays(schedule = false) {
+    _forceHideAllOverlays(schedule = false, delay = 1000) {
       this._lastPointerX = null;
       this._lastPointerY = null;
       this._isPointerOverControls = false;
@@ -567,8 +751,12 @@
       this._isPointerOverSkip = false;
       this._isPointerInSkipHotspot = false;
       if (schedule) {
-        this._scheduleHideControls(1000);
-        this._scheduleHideSkip(1000);
+        if (this.controlsEl && this.controlsEl.classList.contains('ls-visible')) {
+          this._scheduleHideControls(delay);
+        }
+        if (this.skipBtn && this.skipBtn.classList.contains('ls-visible')) {
+          this._scheduleHideSkip(delay);
+        }
       } else {
         this._cancelControlsHideTimer();
         this._cancelSkipHideTimer();
@@ -597,12 +785,12 @@
     }
 
     _checkControlsLeave() {
-      if (this._isPointerOverControls || this._isPointerInHotspot) return;
+      if (this._isPointerOverControls || this._controlsHideTimer) return;
       this._scheduleHideControls(1000);
     }
 
     _checkSkipLeave() {
-      if (this._isPointerOverSkip || this._isPointerInSkipHotspot) return;
+      if (this._isPointerOverSkip || this._skipHideTimer) return;
       this._scheduleHideSkip(1000);
     }
 
@@ -611,18 +799,7 @@
       this._controlsHideTimer = setTimeout(() => {
         this._controlsHideTimer = null;
         this._isPointerOverControls = this._isElementHovered(this.controlsEl);
-        if (this._lastPointerX !== null && this._lastPointerY !== null) {
-          const root = this._getEffectiveRoot();
-          if (root) {
-            this._isPointerInHotspot = this._getHotspotZones(
-              root.getBoundingClientRect(),
-              this._lastPointerX,
-              this._lastPointerY
-            ).inControlsZone;
-          }
-        }
-        if (this._isPointerOverControls || this._isPointerInHotspot) {
-          // Reschedule instead of dropping the timer so controls can never stay stuck visible
+        if (this._isPointerOverControls) {
           if (this.controlsEl && this.controlsEl.classList.contains('ls-visible')) {
             this._scheduleHideControls(500);
           }
@@ -639,17 +816,7 @@
       this._skipHideTimer = setTimeout(() => {
         this._skipHideTimer = null;
         this._isPointerOverSkip = this._isElementHovered(this.skipBtn);
-        if (this._lastPointerX !== null && this._lastPointerY !== null) {
-          const root = this._getEffectiveRoot();
-          if (root) {
-            this._isPointerInSkipHotspot = this._getHotspotZones(
-              root.getBoundingClientRect(),
-              this._lastPointerX,
-              this._lastPointerY
-            ).inSkipZone;
-          }
-        }
-        if ((this._isPointerOverSkip || this._isPointerInSkipHotspot) && !this._isLiveStream()) {
+        if (this._isPointerOverSkip && !this._isSkipBlocked()) {
           if (this.skipBtn && this.skipBtn.classList.contains('ls-visible')) {
             this._scheduleHideSkip(500);
           }
@@ -667,7 +834,10 @@
       if ((this.video.readyState >= 1 || this.video.srcObject) && !Number.isFinite(dur)) {
         return true;
       }
-      const root = this.playerRoot || this.host;
+      const root = this.overlayRoot || this.host;
+      if (Players && this.adapter && Players.isAdapterLive(this.adapter, window.location.href, root, this.video)) {
+        return true;
+      }
       if (root && root.classList) {
         if (root.classList.contains('vjs-live') ||
             root.classList.contains('jw-flag-live') ||
@@ -693,16 +863,44 @@
       return false;
     }
 
+    _isAdPlaying() {
+      if (!Players || !this.adapter) return false;
+      return Players.isAdapterAd(this.adapter, this.overlayRoot || this.host);
+    }
+
+    _isShortsMode() {
+      if (!Players || !this.adapter) return false;
+      return Players.isAdapterShorts(this.adapter, window.location.href, this.overlayRoot || this.host);
+    }
+
+    _isSkipBlocked() {
+      return this._isLiveStream() || this._isAdPlaying() || this._isShortsMode();
+    }
+
     _updateCompactMode() {
       const root = this._getEffectiveRoot();
       if (!root) return false;
       const rect = root.getBoundingClientRect();
-      const isMiniClass = Boolean(
-        root.closest && root.closest('.ytp-miniplayer-ui, .ytp-miniplayer, [class*="miniplayer" i], [data-pip="true"]')
+      const isSmallEnoughForMini = rect.width > 0 && rect.height > 0 && rect.width <= 640 && rect.height <= 420;
+      const isMiniClass = isSmallEnoughForMini && Boolean(
+        root.closest && root.closest('.ytp-miniplayer-ui, .ytp-miniplayer, ytd-miniplayer[active], [class*="miniplayer" i], [data-pip="true"]')
       );
       const compact = isMiniClass || (rect.width > 0 && rect.height > 0 && (rect.width <= 540 || rect.height <= 310));
       const ultraCompact = compact && rect.width > 0 && rect.width <= 420;
       this._isCompact = compact;
+
+      if (this.controlsEl) {
+        const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+        const topOffset = compact
+          ? 8
+          : (Players ? Players.computeControlsTopOffset(this.adapter, root, isFs) : 12);
+        this._controlsTopOffset = topOffset;
+        if (!compact) {
+          this.controlsEl.style.setProperty('--anipure-top-offset', topOffset + 'px');
+        } else {
+          this.controlsEl.style.removeProperty('--anipure-top-offset');
+        }
+      }
 
       [this.controlsEl, this.skipBtn, this.hudEl, this.splitLeftLabel, this.splitRightLabel].forEach(el => {
         if (!el) return;
@@ -717,7 +915,7 @@
       const lang = I18n ? I18n.resolveLanguage(currentSettings.language) : 'ru';
       const skipSec = currentSettings.skipDuration || 85;
       const skipHotkey = currentSettings.hotkeySkip || 'Alt+X';
-      const skipAllowed = Boolean(currentSettings.skipOpEnabled && !this._isLiveStream());
+      const skipAllowed = Boolean(currentSettings.skipOpEnabled && !this._isSkipBlocked());
 
       if (this.skipBtn.classList.contains('ls-hidden') === skipAllowed) {
         this.skipBtn.classList.toggle('ls-hidden', !skipAllowed);
@@ -748,7 +946,7 @@
     _syncGeometry() {
       if (!this.video || !this.host || !this.canvas) return;
       this._updateCompactMode();
-      if (!this.active) {
+      if (!this.active || this.drmProtected) {
         this.canvas.classList.add('ls-hidden');
         return;
       }
@@ -759,7 +957,6 @@
         return;
       }
 
-      // Compute exact rendered video rectangle inside element (respecting aspect ratio letterbox)
       const sw = this.video.videoWidth || vRect.width;
       const sh = this.video.videoHeight || vRect.height;
       const vAspect = sw / sh;
@@ -784,25 +981,54 @@
       this.canvas.style.top = offsetY + 'px';
       this.canvas.style.width = drawW + 'px';
       this.canvas.style.height = drawH + 'px';
+
+      // Preserve subtitle layers (e.g. Crunchyroll Vilos libassjs-canvas / JW captions)
+      if (this.adapter && this.adapter.keepBelowSubtitles && this.overlayRoot && this.overlayRoot.querySelector) {
+        const subs = this.adapter.subtitleSelectors || [];
+        for (const sel of subs) {
+          try {
+            const subEl = this.overlayRoot.querySelector(sel);
+            if (subEl) {
+              const z = parseInt(window.getComputedStyle(subEl).zIndex, 10);
+              if (Number.isNaN(z) || z <= 1) {
+                subEl.style.zIndex = '3';
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
       this._syncSplitHandlePosition();
     }
 
     _syncSplitHandlePosition() {
       if (!this.splitHandleEl || !this.canvas) return;
+      const root = this.overlayRoot || this.host;
+      const cRect = this.canvas.getBoundingClientRect();
+      const rRect = root ? root.getBoundingClientRect() : null;
+      if (cRect.width > 0 && cRect.height > 0 && rRect) {
+        const relLeft = (cRect.left - rRect.left) + cRect.width * currentSettings.splitPosition;
+        const relTop = cRect.top - rRect.top;
+        this.splitHandleEl.style.left = relLeft + 'px';
+        this.splitHandleEl.style.top = relTop + 'px';
+        this.splitHandleEl.style.height = cRect.height + 'px';
+        this.splitHandleEl.style.bottom = 'auto';
+        return;
+      }
       const leftPx = parseFloat(this.canvas.style.left || '0');
       const widthPx = parseFloat(this.canvas.style.width || '0');
       if (!widthPx) return;
-      const x = leftPx + widthPx * currentSettings.splitPosition;
-      this.splitHandleEl.style.left = x + 'px';
+      this.splitHandleEl.style.left = (leftPx + widthPx * currentSettings.splitPosition) + 'px';
     }
 
     _showToast(message) {
-      if (!this.host) return;
+      const root = this.overlayRoot || this.host;
+      if (!root) return;
       if (this.toastEl) this.toastEl.remove();
       const el = document.createElement('div');
       el.className = 'anipure-toast lumascale-toast';
       el.textContent = message;
-      this.host.appendChild(el);
+      root.appendChild(el);
       this.toastEl = el;
       setTimeout(() => {
         if (this.toastEl === el) {
@@ -814,7 +1040,6 @@
 
     applySettings(settings) {
       currentSettings = settings;
-      // In demo / test-bench mode, settings.enabled directly controls playerActive for automated testing
       if (!isExtensionContextValid() && typeof settings.enabled === 'boolean') {
         this.playerActive = Boolean(settings.enabled);
       }
@@ -823,7 +1048,10 @@
 
     _updatePlayerState() {
       const allowed = isAllowedOnThisPage(currentSettings);
-      const shouldRun = Boolean(this.playerActive && currentSettings.enabled && allowed);
+      if (this.video && this.video.mediaKeys) {
+        this.drmProtected = true;
+      }
+      const shouldRun = Boolean(this.playerActive && currentSettings.enabled && allowed && !this.drmProtected);
       this.active = shouldRun;
 
       const lang = I18n ? I18n.resolveLanguage(currentSettings.language) : 'ru';
@@ -831,15 +1059,16 @@
       const toggleBtn = this.controlsEl.querySelector('[data-act="toggle"]');
       const splitBtn = this.controlsEl.querySelector('[data-act="split"]');
       toggleBtn.classList.toggle('ls-active', shouldRun);
+      toggleBtn.setAttribute('aria-pressed', String(shouldRun));
       toggleBtn.title = I18n ? I18n.t('playerToggleTitle', lang) : 'Включить или выключить улучшение';
       toggleBtn.querySelector('.ls-toggle-text').textContent = shouldRun
         ? (I18n ? I18n.t('playerOn', lang) : 'AniPure: ВКЛ')
         : (I18n ? I18n.t('playerOff', lang) : 'AniPure: ВЫКЛ');
 
-      // The Before/After function must NOT appear in the player unless activated in settings first
       const splitAllowed = Boolean(shouldRun && currentSettings.splitScreen);
       splitBtn.classList.toggle('ls-hidden', !splitAllowed);
       splitBtn.classList.toggle('ls-active', splitAllowed);
+      splitBtn.setAttribute('aria-pressed', String(splitAllowed));
       splitBtn.title = I18n ? I18n.t('playerSplitTitle', lang) : 'Сравнение До / После';
       const splitTextNode = splitBtn.querySelector('span');
       if (splitTextNode) {
@@ -877,6 +1106,7 @@
           try {
             this.pipeline = new PipelineClass(this.video, this.canvas, currentSettings, {
               onTelemetry: (t) => {
+                t.adapterName = this.adapter ? this.adapter.name : null;
                 this.lastTelemetry = t;
                 this._renderHud(t);
               },
@@ -885,6 +1115,25 @@
                 if (!this.corsWarned) {
                   this.corsWarned = true;
                   this._showToast(I18n ? I18n.t('toastCors', lang) : 'AniPure: видео защищено CORS/DRM на этом домене');
+                }
+              },
+              onDrmDetected: () => {
+                this.drmProtected = true;
+                this.canvas.classList.add('ls-hidden');
+                if (!this.drmWarned) {
+                  this.drmWarned = true;
+                  this._showToast(I18n ? I18n.t('toastDrm', lang) : 'AniPure: поток защищён DRM (Widevine)');
+                }
+              },
+              onContextLost: () => {
+                this.canvas.classList.add('ls-hidden');
+                this._showToast(I18n ? I18n.t('toastContextLost', lang) : 'AniPure: потерян контекст GPU, восстановление...');
+              },
+              onContextRestored: () => {
+                if (this.active) {
+                  this._syncGeometry();
+                  this.canvas.classList.remove('ls-hidden');
+                  this.pipeline.start();
                 }
               },
               onAutoThrottle: (info) => {
@@ -970,7 +1219,7 @@
     skipOpening() {
       if (!this.video || typeof this.video.currentTime !== 'number') return false;
       if (this.video.readyState < 1 && !this.video.srcObject) return false;
-      if (this._isLiveStream()) return false;
+      if (this._isSkipBlocked()) return false;
 
       const now = Date.now();
       if (now - lastSkipTimestamp < 400) {
@@ -983,7 +1232,6 @@
         ? this.video.duration
         : Infinity;
 
-      // Safe seek: never exceed duration, leave 0.5s if near the end, and never rewind backwards
       const maxTime = Number.isFinite(duration) ? Math.max(current, duration - 0.5) : Infinity;
       const targetTime = Math.max(current, Math.min(current + sec, maxTime));
       const actualDelta = Math.round(targetTime - current);
@@ -1017,15 +1265,9 @@
         this.osdBadge.removeChild(this.osdBadge.firstChild);
       }
 
-      const osdSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      osdSvg.setAttribute('width', '18');
-      osdSvg.setAttribute('height', '18');
-      osdSvg.setAttribute('viewBox', '0 0 16 16');
-      osdSvg.setAttribute('fill', 'currentColor');
-      const osdPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      osdPath.setAttribute('d', 'M2 3.5l6 4.5-6 4.5V3.5zm7 0l6 4.5-6 4.5V3.5z');
-      osdSvg.appendChild(osdPath);
-      this.osdBadge.appendChild(osdSvg);
+      this.osdBadge.appendChild(createSvgIcon(18, 18, '0 0 16 16', [
+        { tag: 'path', attrs: { d: 'M2 3.5l6 4.5-6 4.5V3.5zm7 0l6 4.5-6 4.5V3.5z' } }
+      ], { fill: 'currentColor' }));
 
       const osdSpan = document.createElement('span');
       osdSpan.textContent = osdText;
@@ -1054,10 +1296,31 @@
       this._cancelHideTimer();
       if (this._osdTimer) clearTimeout(this._osdTimer);
       if (this.resizeObserver) this.resizeObserver.disconnect();
+      if (this.videoStyleObserver) this.videoStyleObserver.disconnect();
+      if (this._moveTargets && this._boundHandlePlayerMove) {
+        this._moveTargets.forEach(el => {
+          el.removeEventListener('mousemove', this._boundHandlePlayerMove);
+          el.removeEventListener('pointermove', this._boundHandlePlayerMove);
+          el.removeEventListener('mouseleave', this._boundHandlePlayerLeave);
+        });
+        this._moveTargets = [];
+      }
+      if (this.video && this._videoListeners.length) {
+        this._videoListeners.forEach(({ eventName, handler, opts }) => {
+          this.video.removeEventListener(eventName, handler, opts);
+        });
+        this._videoListeners = [];
+      }
       if (this._boundDocMove) document.removeEventListener('pointermove', this._boundDocMove);
       if (this._boundDocLeave) document.removeEventListener('mouseleave', this._boundDocLeave);
       if (this._boundWinBlur) window.removeEventListener('blur', this._boundWinBlur);
+      if (this._boundWinResize) window.removeEventListener('resize', this._boundWinResize);
       if (this._boundVisChange) document.removeEventListener('visibilitychange', this._boundVisChange);
+      if (this._boundYtNav) window.removeEventListener('yt-navigate-finish', this._boundYtNav);
+      if (this._boundFsChange) {
+        document.removeEventListener('fullscreenchange', this._boundFsChange);
+        document.removeEventListener('webkitfullscreenchange', this._boundFsChange);
+      }
       if (this._boundWindowMove) window.removeEventListener('mousemove', this._boundWindowMove);
       if (this._boundWindowUp) window.removeEventListener('mouseup', this._boundWindowUp);
       if (this.pipeline) this.pipeline.destroy();
@@ -1071,13 +1334,16 @@
     videos.forEach(v => {
       if (!attachedVideos.has(v)) {
         const rect = v.getBoundingClientRect();
-        // Attach once video has reasonable player size or metadata
         if (rect.width >= 120 || v.videoWidth >= 120 || v.readyState >= 1) {
-          attachedVideos.set(v, new VideoEnhancerController(v));
+          try {
+            attachedVideos.set(v, new VideoEnhancerController(v));
+          } catch (_) {}
         } else {
           v.addEventListener('loadedmetadata', () => {
             if (!attachedVideos.has(v)) {
-              attachedVideos.set(v, new VideoEnhancerController(v));
+              try {
+                attachedVideos.set(v, new VideoEnhancerController(v));
+              } catch (_) {}
             }
           }, { once: true });
         }
@@ -1121,14 +1387,27 @@
         });
       }
       chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings: updated }).catch(() => {});
-    } catch (_) {
-      // Extension was reloaded while this tab remained open — ignore cleanly
-    }
+    } catch (_) {}
   }
 
-  // Load initial settings
+  // Initial shadow host discovery (single bounded pass)
+  if (document.body) {
+    collectShadowHostsFromSubtree(document.body);
+  }
+
+  // Load initial settings & top-tab URL (for iframe whitelist support)
   if (isExtensionContextValid() && chrome.storage && chrome.storage.local) {
     try {
+      if (window.self !== window.top) {
+        chrome.runtime.sendMessage({ type: 'GET_TOP_TAB_URL' }, (res) => {
+          if (chrome.runtime.lastError) return;
+          if (res && res.url) {
+            topTabUrl = res.url;
+            attachedVideos.forEach(ctrl => ctrl._updatePlayerState());
+          }
+        });
+      }
+
       chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
         if (!isExtensionContextValid()) return;
         const s = res ? (res.anipureSettings || res.lumascaleSettings) : null;
@@ -1156,18 +1435,25 @@
         }
         if (msg.type === 'GET_TELEMETRY') {
           let best = null;
+          let drmProtected = false;
+          let adapterName = null;
           for (const ctrl of attachedVideos.values()) {
+            if (ctrl.adapter && !adapterName) adapterName = ctrl.adapter.name;
+            if (ctrl.drmProtected) drmProtected = true;
             if (ctrl.lastTelemetry) {
               best = ctrl.lastTelemetry;
               break;
             } else if (ctrl.pipeline) {
               best = ctrl.pipeline.getTelemetry();
+              best.adapterName = ctrl.adapter ? ctrl.adapter.name : null;
               break;
             }
           }
           sendResponse({
             videoCount: attachedVideos.size,
             telemetry: best,
+            drmProtected,
+            adapterName,
             url: window.location.href
           });
           return false;
@@ -1192,7 +1478,11 @@
       getSettings: () => currentSettings,
       getTelemetry: () => {
         for (const ctrl of attachedVideos.values()) {
-          if (ctrl.pipeline) return ctrl.pipeline.getTelemetry();
+          if (ctrl.pipeline) {
+            const t = ctrl.pipeline.getTelemetry();
+            t.adapterName = ctrl.adapter ? ctrl.adapter.name : null;
+            return t;
+          }
         }
         return null;
       },
@@ -1227,12 +1517,11 @@
     if (!currentSettings.skipOpEnabled) return false;
     const now = Date.now();
     if (now - lastSkipTimestamp < 400) {
-      return false; // Debounce rapid / double triggers
+      return false;
     }
 
     const candidates = [];
 
-    // 1. If user recently interacted with a controller and its video is valid and not ended
     if (lastInteractedCtrl && attachedVideos.has(lastInteractedCtrl.video)) {
       const v = lastInteractedCtrl.video;
       if (document.contains(v) && v.isConnected && !v.ended && (v.readyState >= 1 || v.srcObject || !v.paused)) {
@@ -1240,7 +1529,6 @@
       }
     }
 
-    // 2. Currently playing videos (not ended), prioritizing audible then largest screen area
     const playing = [];
     for (const ctrl of attachedVideos.values()) {
       if (candidates.includes(ctrl)) continue;
@@ -1260,7 +1548,6 @@
       playing.forEach(p => candidates.push(p.ctrl));
     }
 
-    // 3. Fallback: other attached videos (not ended) with active pipeline or largest visible area
     const others = [];
     for (const ctrl of attachedVideos.values()) {
       if (candidates.includes(ctrl)) continue;
@@ -1274,7 +1561,6 @@
     others.sort((a, b) => b.area - a.area);
     others.forEach(o => candidates.push(o.ctrl));
 
-    // Try candidates in order: first successful seek handles the request
     for (const ctrl of candidates) {
       if (ctrl.skipOpening()) {
         lastInteractedCtrl = ctrl;
@@ -1285,7 +1571,6 @@
   }
 
   window.addEventListener('message', (e) => {
-    // In extension mode, frame/tab messaging is handled via chrome.runtime, never untrusted postMessage
     if (isExtensionContextValid()) return;
     if (!e.data || typeof e.data !== 'object') return;
 
@@ -1320,25 +1605,13 @@
 
   function extractKey(e) {
     if (!e) return '';
-    if (e.code && e.code.startsWith('Key')) {
-      return e.code.slice(3).toUpperCase();
-    }
-    if (e.code && e.code.startsWith('Digit')) {
-      return e.code.slice(5);
-    }
-    if (e.code && e.code.startsWith('F') && /^F\d+$/.test(e.code)) {
-      return e.code;
-    }
-    if (e.code === 'Space' || e.key === ' ') {
-      return 'Space';
-    }
+    if (e.code && e.code.startsWith('Key')) return e.code.slice(3).toUpperCase();
+    if (e.code && e.code.startsWith('Digit')) return e.code.slice(5);
+    if (e.code && e.code.startsWith('F') && /^F\d+$/.test(e.code)) return e.code;
+    if (e.code === 'Space' || e.key === ' ') return 'Space';
     const raw = (e.key || '').toLowerCase();
-    if (CYRILLIC_KEY_MAP[raw]) {
-      return CYRILLIC_KEY_MAP[raw];
-    }
-    if (e.key && e.key.length === 1) {
-      return e.key.toUpperCase();
-    }
+    if (CYRILLIC_KEY_MAP[raw]) return CYRILLIC_KEY_MAP[raw];
+    if (e.key && e.key.length === 1) return e.key.toUpperCase();
     return e.key || '';
   }
 
@@ -1362,7 +1635,7 @@
   }
 
   window.addEventListener('keydown', (e) => {
-    if (e.repeat) return; // Prevent repeated seeks or rapid firing when key is held down
+    if (e.repeat) return;
 
     const target = e.target;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
@@ -1384,12 +1657,9 @@
           chrome.runtime.sendMessage({ type: 'TRIGGER_SCREENSHOT' }).catch(() => {});
         } catch (_) {}
       } else {
-        // Standalone test/demo page mode
         try {
           for (let i = 0; i < window.frames.length; i++) {
-            try {
-              window.frames[i].postMessage({ type: 'ANIPURE_EXECUTE_SCREENSHOT' }, '*');
-            } catch (_) {}
+            try { window.frames[i].postMessage({ type: 'ANIPURE_EXECUTE_SCREENSHOT' }, '*'); } catch (_) {}
           }
           if (window.parent && window.parent !== window) {
             window.parent.postMessage({ type: 'ANIPURE_EXECUTE_SCREENSHOT' }, '*');
@@ -1414,12 +1684,9 @@
           chrome.runtime.sendMessage({ type: 'TRIGGER_SKIP_OP' }).catch(() => {});
         } catch (_) {}
       } else {
-        // Standalone test/demo page mode
         try {
           for (let i = 0; i < window.frames.length; i++) {
-            try {
-              window.frames[i].postMessage({ type: 'ANIPURE_EXECUTE_SKIP_OP' }, '*');
-            } catch (_) {}
+            try { window.frames[i].postMessage({ type: 'ANIPURE_EXECUTE_SKIP_OP' }, '*'); } catch (_) {}
           }
           if (window.parent && window.parent !== window) {
             window.parent.postMessage({ type: 'ANIPURE_EXECUTE_SKIP_OP' }, '*');
@@ -1432,17 +1699,41 @@
 
   let moPendingTimer = null;
   const mo = new MutationObserver((mutations) => {
-    const onlyOwnUi = mutations.every((m) => {
+    let hasRelevantChange = false;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
       const t = m.target;
-      return t && t.closest && t.closest('.anipure-overlay-controls, .anipure-skip-btn, .anipure-osd-badge, .anipure-hud, .anipure-toast');
-    });
-    if (onlyOwnUi || moPendingTimer) return;
+      if (t && t.closest && t.closest('.anipure-overlay-controls, .anipure-skip-btn, .anipure-osd-badge, .anipure-hud, .anipure-toast')) {
+        continue;
+      }
+      if (m.addedNodes && m.addedNodes.length > 0) {
+        for (let j = 0; j < m.addedNodes.length; j++) {
+          const n = m.addedNodes[j];
+          if (n.nodeType !== 1) continue;
+          if (n.tagName === 'VIDEO' || (n.querySelector && n.querySelector('video'))) {
+            hasRelevantChange = true;
+          }
+          if (n.shadowRoot) {
+            knownShadowHosts.add(n);
+            hasRelevantChange = true;
+          } else if (n.tagName && n.tagName.includes('-')) {
+            collectShadowHostsFromSubtree(n);
+            hasRelevantChange = true;
+          }
+        }
+      }
+      if (m.removedNodes && m.removedNodes.length > 0 && attachedVideos.size > 0) {
+        hasRelevantChange = true;
+      }
+    }
+    if (!hasRelevantChange || moPendingTimer) return;
     moPendingTimer = setTimeout(() => {
       moPendingTimer = null;
       scanAndAttach();
-    }, 120);
+    }, 150);
   });
   mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
+
   const scanTimer = setInterval(() => {
     if (typeof chrome !== 'undefined' && chrome.runtime && !isExtensionContextValid()) {
       clearInterval(scanTimer);
@@ -1450,5 +1741,5 @@
       return;
     }
     scanAndAttach();
-  }, 2500);
+  }, 3000);
 })();

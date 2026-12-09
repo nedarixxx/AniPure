@@ -10,7 +10,25 @@
       ]
     },
     "condition": {
-      "resourceTypes": ["media"]
+      "resourceTypes": ["media"],
+      "excludedRequestDomains": [
+        "youtube.com",
+        "googlevideo.com",
+        "google.com",
+        "twitch.tv",
+        "ttvnw.net",
+        "vk.com",
+        "vkvideo.ru",
+        "vkuservideo.net",
+        "netflix.com",
+        "nflxvideo.net",
+        "kinopoisk.ru",
+        "yandex.ru",
+        "dzen.ru",
+        "rutube.ru",
+        "crunchyroll.com",
+        "github.com"
+      ]
     }
   }
 ]

@@ -17,7 +17,7 @@
           </svg>
         </span>
         <span class="brand-name" data-i18n="brandShort">AniPure</span>
-        <a href="https://github.com/nedarixxx/AniPure" target="_blank" rel="noopener noreferrer" class="brand-ver" title="GitHub: nedarixxx/AniPure">0.3.0</a>
+        <a href="https://github.com/nedarixxx/AniPure" target="_blank" rel="noopener noreferrer" class="brand-ver" title="GitHub: nedarixxx/AniPure">0.4.0</a>
       </div>
       <div class="topbar-right">
         <button type="button" class="theme-btn" id="themeToggleBtn" data-i18n="themeLight">Светлая</button>
@@ -39,9 +39,9 @@
 
     <!-- Navigation Tabs -->
     <nav class="tabs" role="tablist">
-      <button type="button" class="tab-btn active" data-tab="picture" data-i18n="tabPicture">Картинка</button>
-      <button type="button" class="tab-btn" data-tab="tune" data-i18n="tabTune">Цвет и экран</button>
-      <button type="button" class="tab-btn" data-tab="sites" data-i18n="tabSites">Сайты и ПК</button>
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="picture" data-i18n="tabPicture">Картинка</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tune" data-i18n="tabTune">Цвет и экран</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="sites" data-i18n="tabSites">Сайты и ПК</button>
     </nav>
 
     <!-- Body -->
@@ -65,6 +65,7 @@
         <div>
           <div class="field-head">
             <span class="field-label" data-i18n="modeTitle">Алгоритм улучшения</span>
+            <span class="custom-pill" id="modeCustomBadge" hidden>Ручная настройка</span>
           </div>
           <div class="mode-list" id="modeList">
             <button type="button" class="mode-item" data-mode="mode_gan">

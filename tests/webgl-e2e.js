@@ -187,8 +187,10 @@ async function run() {
       const verLink = document.querySelector('.brand-ver');
       const brandVersionText = verLink ? verLink.textContent.trim() : '';
       const brandVersionHref = verLink ? verLink.getAttribute('href') : '';
+      const customBadge = document.getElementById('modeCustomBadge');
+      const customBadgeVisible = Boolean(customBadge && !customBadge.hidden);
 
-      return { amoledBg, overflowX, anyClipped, modeCards, colorCount, cpDesc, playerBtnChecked, casText, skipChecked, skipDurationVal, skipHotkeyVal, brandVersionText, brandVersionHref };
+      return { amoledBg, overflowX, anyClipped, modeCards, colorCount, cpDesc, playerBtnChecked, casText, skipChecked, skipDurationVal, skipHotkeyVal, brandVersionText, brandVersionHref, customBadgeVisible };
     })()`);
 
     // Capture screenshot of Tab 2 ("Цвет и текст") in AMOLED theme
@@ -204,8 +206,11 @@ async function run() {
     if (popupCheck.amoledBg !== 'rgb(0, 0, 0)') throw new Error('AMOLED background is not true black: ' + popupCheck.amoledBg);
     if (lightBg !== 'rgb(255, 255, 255)') throw new Error('Light background is not white: ' + lightBg);
     if (popupCheck.overflowX || popupCheck.anyClipped) throw new Error('Popup UI overflow/clipping detected');
-    if (popupCheck.brandVersionText !== '0.3.0' || popupCheck.brandVersionHref !== 'https://github.com/nedarixxx/AniPure') {
+    if (popupCheck.brandVersionText !== '0.4.0' || popupCheck.brandVersionHref !== 'https://github.com/nedarixxx/AniPure') {
       throw new Error('Brand version link check failed: ' + JSON.stringify(popupCheck));
+    }
+    if (!popupCheck.customBadgeVisible) {
+      throw new Error('Custom mode badge did not appear after adjusting slider: ' + JSON.stringify(popupCheck));
     }
     if (popupCheck.modeCards < 6 || popupCheck.colorCount !== 6 || !popupCheck.playerBtnChecked || popupCheck.casText !== '60%' || !popupCheck.skipChecked || !popupCheck.skipDurationVal.includes('85') || popupCheck.skipHotkeyVal !== 'Alt+X') {
       throw new Error('New popup controls failed: ' + JSON.stringify(popupCheck));
@@ -333,6 +338,44 @@ async function run() {
       const osdText = osdBadge ? osdBadge.textContent : '';
       const osdShown = osdBadge ? osdBadge.classList.contains('ls-show') : false;
 
+      // Test slight pointer move away from Skip button (still near right edge, NOT center) autohides cleanly
+      let skipSlightMoveShown = '';
+      let skipSlightMoveHidden = '';
+      if (host && skipBtn) {
+        skipBtn.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 260));
+        skipSlightMoveShown = getComputedStyle(skipBtn).opacity;
+        skipBtn.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+        host.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: hostRect.right - 110,
+          clientY: hostRect.top + hostRect.height * 0.50
+        }));
+        await new Promise(r => setTimeout(r, 1250));
+        skipSlightMoveHidden = getComputedStyle(skipBtn).opacity;
+      }
+
+      // Test fullscreenchange hides visible controls & Skip button cleanly without leaving them stuck
+      let fsControlsHidden = '';
+      let fsSkipHidden = '';
+      if (host && controls && skipBtn) {
+        host.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: hostRect.right - 20,
+          clientY: hostRect.top + 20
+        }));
+        host.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: hostRect.right - 25,
+          clientY: hostRect.top + hostRect.height * 0.50
+        }));
+        await new Promise(r => setTimeout(r, 150));
+        document.dispatchEvent(new Event('fullscreenchange'));
+        await new Promise(r => setTimeout(r, 750));
+        fsControlsHidden = getComputedStyle(controls).opacity;
+        fsSkipHidden = getComputedStyle(skipBtn).opacity;
+      }
+
       return {
         handleWhenSplitOff,
         handleWhenSplitOn,
@@ -347,7 +390,11 @@ async function run() {
           timeBeforeSkip,
           timeAfterSkip,
           osdShown,
-          osdText
+          osdText,
+          skipSlightMoveShown,
+          skipSlightMoveHidden,
+          fsControlsHidden,
+          fsSkipHidden
         },
         overlayCheck: {
           toggleText,
@@ -467,6 +514,12 @@ async function run() {
     }
     if (Math.round(videoCheck.skipCheck.timeAfterSkip - videoCheck.skipCheck.timeBeforeSkip) !== 85) {
       throw new Error('Skip button did not advance video currentTime by 85s: ' + JSON.stringify(videoCheck.skipCheck));
+    }
+    if (videoCheck.skipCheck.skipSlightMoveShown !== '1' || videoCheck.skipCheck.skipSlightMoveHidden !== '0') {
+      throw new Error('Skip button remained stuck after slight cursor move away: ' + JSON.stringify(videoCheck.skipCheck));
+    }
+    if (videoCheck.skipCheck.fsControlsHidden !== '0' || videoCheck.skipCheck.fsSkipHidden !== '0') {
+      throw new Error('Overlay controls/skip stayed visible after fullscreenchange: ' + JSON.stringify(videoCheck.skipCheck));
     }
     if (videoCheck.displayWhenOn === 'none' || videoCheck.canvasW < 1920) {
       throw new Error('WebGL2 Anime4K canvas did not upscale properly: ' + JSON.stringify(videoCheck));

@@ -89,11 +89,16 @@ input:focus-visible {
 }
 
 .topbar {
-  background: var(--surface);
+  background: rgba(10, 10, 13, 0.86);
+  backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
   position: sticky;
   top: 0;
   z-index: 10;
+}
+
+html[data-theme="light"] .topbar {
+  background: rgba(250, 250, 250, 0.88);
 }
 
 .topbar-inner {
@@ -197,8 +202,9 @@ input:focus-visible {
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 20px;
+  border-radius: 12px;
+  padding: 22px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .card-header {
@@ -308,6 +314,7 @@ h1.card-title {
 .metric-cell.recommended {
   border-color: var(--ok);
   background: var(--ok-dim);
+  box-shadow: inset 0 2px 0 var(--ok);
 }
 
 .metric-label {
@@ -485,7 +492,13 @@ h1.card-title {
 .setting-row input[type="range"]::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 99px;
-  background: var(--surface-2);
+  background: linear-gradient(
+    to right,
+    var(--ok) 0%,
+    var(--ok) var(--pct, 0%),
+    var(--surface-2) var(--pct, 0%),
+    var(--surface-2) 100%
+  );
   border: 1px solid var(--border-strong);
 }
 

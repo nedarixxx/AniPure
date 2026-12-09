@@ -13,7 +13,7 @@
 
   const APP_META = {
     name: 'AniPure',
-    version: '0.3.0'
+    version: '0.4.0'
   };
 
   const PERFORMANCE_TIERS = {
@@ -422,22 +422,32 @@
     }
   }
 
-  function matchesWhitelist(rawUrl, whitelistEnabled, whitelist) {
+  function matchesWhitelist(rawUrl, whitelistEnabled, whitelist, extraUrls) {
     if (!whitelistEnabled) return true;
     if (!Array.isArray(whitelist) || whitelist.length === 0) return false;
-    try {
-      const u = new URL(rawUrl);
-      const pageStr = u.origin + u.pathname;
-      return whitelist.some(item => {
-        if (!item || !item.value) return false;
-        if (item.type === 'domain') return u.hostname === item.value || u.hostname.endsWith('.' + item.value);
-        if (item.type === 'page') return pageStr === item.value;
-        if (item.type === 'path') return pageStr.startsWith(item.value);
-        return false;
+    const candidates = [rawUrl];
+    if (Array.isArray(extraUrls)) {
+      extraUrls.forEach(u => {
+        if (typeof u === 'string' && u) candidates.push(u);
       });
-    } catch (_) {
-      return false;
+    } else if (typeof extraUrls === 'string' && extraUrls) {
+      candidates.push(extraUrls);
     }
+    return candidates.some(candidate => {
+      try {
+        const u = new URL(candidate);
+        const pageStr = u.origin + u.pathname;
+        return whitelist.some(item => {
+          if (!item || !item.value) return false;
+          if (item.type === 'domain') return u.hostname === item.value || u.hostname.endsWith('.' + item.value);
+          if (item.type === 'page') return pageStr === item.value;
+          if (item.type === 'path') return pageStr.startsWith(item.value);
+          return false;
+        });
+      } catch (_) {
+        return false;
+      }
+    });
   }
 
   function classifyBenchmarkResult(scores, langSetting) {
