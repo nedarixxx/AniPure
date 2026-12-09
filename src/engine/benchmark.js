@@ -45,7 +45,9 @@
       gl.shaderSource(sh, src);
       gl.compileShader(sh);
       if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-        throw new Error(gl.getShaderInfoLog(sh));
+        const log = gl.getShaderInfoLog(sh);
+        gl.deleteShader(sh);
+        throw new Error(log);
       }
       return sh;
     };
@@ -59,7 +61,9 @@
     gl.deleteShader(vs);
     gl.deleteShader(fs);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(prog));
+      const log = gl.getProgramInfoLog(prog);
+      gl.deleteProgram(prog);
+      throw new Error(log);
     }
     return prog;
   }
@@ -81,12 +85,20 @@
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
-  async function runGpuBenchmark(onProgress) {
+  async function runGpuBenchmark(onProgress, langSetting) {
+    const I18n = root.AniPureI18n || root.LumaScaleI18n || null;
+    const lang = I18n ? I18n.resolveLanguage(langSetting || 'auto') : 'ru';
+    const labelFor = (key, fallbackRu, fallbackEn) => {
+      if (I18n && typeof I18n.t === 'function') return I18n.t(key, lang);
+      return lang === 'ru' ? fallbackRu : fallbackEn;
+    };
     const report = (step, total, text) => {
       if (typeof onProgress === 'function') onProgress(step, total, text);
     };
 
-    report(0, 5, 'Инициализация WebGL2 и нейросетевого движка Anime4K v4...');
+    report(0, 5, labelFor('benchStep0',
+      'Инициализация WebGL2 и нейросетевого движка Anime4K v4...',
+      'Initializing WebGL2 and Anime4K v4 neural engine...'));
     await sleep(60);
 
     const canvas = document.createElement('canvas');
@@ -101,7 +113,9 @@
     });
 
     if (!gl) {
-      throw new Error('WebGL2 недоступен. Проверьте аппаратное ускорение в настройках Chrome.');
+      throw new Error(lang === 'ru'
+        ? 'WebGL2 недоступен. Проверьте аппаратное ускорение в настройках Chrome.'
+        : 'WebGL2 is unavailable. Check hardware acceleration in browser settings.');
     }
 
     let renderer = 'WebGL2 GPU';
@@ -113,158 +127,180 @@
     }
     const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
 
-    const sh = root.LumaScaleShaders;
-    const pFused = compileProgram(gl, sh.QUAD_VERTEX_SHADER, sh.LUMA_FUSED_FRAG_SHADER);
-    const pInterp = compileProgram(gl, sh.QUAD_VERTEX_SHADER, sh.INTERPOLATION_FRAG_SHADER);
+    let pFused = null;
+    let pInterp = null;
+    let vao = null;
+    let vbo = null;
+    let cnnRunner = null;
+    let texPrev = null;
+    let texCurr = null;
+    let texMid = null;
+    let fboMid = null;
 
-    const vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    const vbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-      -1, -1, 1, -1, -1, 1,
-      -1, 1, 1, -1, 1, 1
-    ]), gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    try {
+      const sh = root.LumaScaleShaders;
+      pFused = compileProgram(gl, sh.QUAD_VERTEX_SHADER, sh.LUMA_FUSED_FRAG_SHADER);
+      pInterp = compileProgram(gl, sh.QUAD_VERTEX_SHADER, sh.INTERPOLATION_FRAG_SHADER);
 
-    const cnnRunner = new root.LumaScaleCNNRunner.Anime4KCNNRunner(gl, vao);
-
-    const srcW = 1280;
-    const srcH = 720;
-    const texPrev = makeTexture(gl, createSyntheticAnimeCanvas(srcW, srcH, 0));
-    const texCurr = makeTexture(gl, createSyntheticAnimeCanvas(srcW, srcH, 10));
-    const texMid = makeTexture(gl, null);
-    gl.bindTexture(gl.TEXTURE_2D, texMid);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, srcW, srcH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    const fboMid = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fboMid);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texMid, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-    const drawFused = (tex, flipY, isCnn, tw, th, outW, outH) => {
-      canvas.width = outW;
-      canvas.height = outH;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, outW, outH);
-      gl.useProgram(pFused);
+      vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.uniform1i(gl.getUniformLocation(pFused, 'uTex'), 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, texCurr);
-      gl.uniform1i(gl.getUniformLocation(pFused, 'uOrigTex'), 1);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uFlipY'), flipY);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uOrigFlipY'), 1.0);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uIsPreUpscaled'), isCnn ? 1.0 : 0.0);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uIsCnnOutput'), isCnn ? 1.0 : 0.0);
-      gl.uniform2f(gl.getUniformLocation(pFused, 'uTexelSize'), 1 / tw, 1 / th);
-      gl.uniform2f(gl.getUniformLocation(pFused, 'uOrigTexelSize'), 1 / srcW, 1 / srcH);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uCasStrength'), isCnn ? 0.36 : 0.72);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uLineEnhance'), isCnn ? 0.20 : 0.55);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uDebandStrength'), isCnn ? 0.0 : 0.25);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uDeringStrength'), 0.75);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uBlackLevelFix'), 1.0);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uVibrance'), 0.05);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uColorProfile'), 1.0);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uAntiFlash'), 0.0);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uVignette'), 0.0);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uSplitScreen'), 0.0);
-      gl.uniform1f(gl.getUniformLocation(pFused, 'uSplitPos'), 0.5);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-    };
+      vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+        -1, -1, 1, -1, -1, 1,
+        -1, 1, 1, -1, 1, 1
+      ]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    const drawFlow = () => {
+      cnnRunner = new root.LumaScaleCNNRunner.Anime4KCNNRunner(gl, vao);
+      const cnnSupported = Boolean(cnnRunner.supported);
+
+      const srcW = 1280;
+      const srcH = 720;
+      texPrev = makeTexture(gl, createSyntheticAnimeCanvas(srcW, srcH, 0));
+      texCurr = makeTexture(gl, createSyntheticAnimeCanvas(srcW, srcH, 10));
+      texMid = makeTexture(gl, null);
+      gl.bindTexture(gl.TEXTURE_2D, texMid);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, srcW, srcH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      fboMid = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboMid);
-      gl.viewport(0, 0, srcW, srcH);
-      gl.useProgram(pInterp);
-      gl.bindVertexArray(vao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, texPrev);
-      gl.uniform1i(gl.getUniformLocation(pInterp, 'uPrevTex'), 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, texCurr);
-      gl.uniform1i(gl.getUniformLocation(pInterp, 'uCurrTex'), 1);
-      gl.uniform1f(gl.getUniformLocation(pInterp, 'uFlipY'), 1.0);
-      gl.uniform1f(gl.getUniformLocation(pInterp, 'uOrigFlipY'), 1.0);
-      gl.uniform2f(gl.getUniformLocation(pInterp, 'uTexelSize'), 1 / srcW, 1 / srcH);
-      gl.uniform1f(gl.getUniformLocation(pInterp, 'uAlpha'), 0.5);
-      gl.uniform1f(gl.getUniformLocation(pInterp, 'uMotionStrength'), 0.8);
-      gl.uniform1f(gl.getUniformLocation(pInterp, 'uSceneCutThreshold'), 0.16);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-    };
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texMid, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    const runCnnStep = (models, outW, outH) => {
-      if (!cnnRunner.supported) {
-        drawFused(texCurr, 1.0, false, srcW, srcH, outW, outH);
-        return;
-      }
-      const res = cnnRunner.runChain(texCurr, srcW, srcH, true, models, maxTexSize);
-      drawFused(res.tex, 0.0, true, res.width, res.height, outW, outH);
-      res.release();
-    };
+      const drawFused = (tex, flipY, isCnn, tw, th, outW, outH) => {
+        canvas.width = outW;
+        canvas.height = outH;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, outW, outH);
+        gl.useProgram(pFused);
+        gl.bindVertexArray(vao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.uniform1i(gl.getUniformLocation(pFused, 'uTex'), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, texCurr);
+        gl.uniform1i(gl.getUniformLocation(pFused, 'uOrigTex'), 1);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uFlipY'), flipY);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uOrigFlipY'), 1.0);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uIsPreUpscaled'), isCnn ? 1.0 : 0.0);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uIsCnnOutput'), isCnn ? 1.0 : 0.0);
+        gl.uniform2f(gl.getUniformLocation(pFused, 'uTexelSize'), 1 / tw, 1 / th);
+        gl.uniform2f(gl.getUniformLocation(pFused, 'uOrigTexelSize'), 1 / srcW, 1 / srcH);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uCasStrength'), isCnn ? 0.36 : 0.72);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uLineEnhance'), isCnn ? 0.20 : 0.55);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uDebandStrength'), isCnn ? 0.0 : 0.25);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uDeringStrength'), 0.75);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uBlackLevelFix'), 1.0);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uVibrance'), 0.05);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uColorProfile'), 1.0);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uAntiFlash'), 0.0);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uVignette'), 0.0);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uSplitScreen'), 0.0);
+        gl.uniform1f(gl.getUniformLocation(pFused, 'uSplitPos'), 0.5);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      };
 
-    const syncPixel = new Uint8Array(4);
-    const gpuSync = () => {
-      gl.finish();
-      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, syncPixel);
-    };
+      const drawFlow = () => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboMid);
+        gl.viewport(0, 0, srcW, srcH);
+        gl.useProgram(pInterp);
+        gl.bindVertexArray(vao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texPrev);
+        gl.uniform1i(gl.getUniformLocation(pInterp, 'uPrevTex'), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, texCurr);
+        gl.uniform1i(gl.getUniformLocation(pInterp, 'uCurrTex'), 1);
+        gl.uniform1f(gl.getUniformLocation(pInterp, 'uFlipY'), 1.0);
+        gl.uniform1f(gl.getUniformLocation(pInterp, 'uOrigFlipY'), 1.0);
+        gl.uniform2f(gl.getUniformLocation(pInterp, 'uTexelSize'), 1 / srcW, 1 / srcH);
+        gl.uniform1f(gl.getUniformLocation(pInterp, 'uAlpha'), 0.5);
+        gl.uniform1f(gl.getUniformLocation(pInterp, 'uMotionStrength'), 0.8);
+        gl.uniform1f(gl.getUniformLocation(pInterp, 'uSceneCutThreshold'), 0.16);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      };
 
-    const measure = (iters, fn) => {
-      // Shader compilation and GPU pipeline warmup
-      for (let i = 0; i < 2; i++) fn();
-      gpuSync();
-      const t0 = performance.now();
-      for (let i = 0; i < iters; i++) fn();
-      gpuSync();
-      return Number(((performance.now() - t0) / iters).toFixed(2));
-    };
+      const runCnnStep = (models, outW, outH) => {
+        if (!cnnSupported) {
+          drawFused(texCurr, 1.0, false, srcW, srcH, outW, outH);
+          return;
+        }
+        const res = cnnRunner.runChain(texCurr, srcW, srcH, true, models, maxTexSize);
+        drawFused(res.tex, 0.0, true, res.width, res.height, outW, outH);
+        res.release();
+      };
 
-    report(1, 5, 'Тест 1/5: Экономный режим (1 проход, Full HD)...');
-    await sleep(40);
-    const fastMs = measure(12, () => drawFused(texCurr, 1.0, false, srcW, srcH, 1920, 1080));
+      const syncPixel = new Uint8Array(4);
+      const gpuSync = () => {
+        gl.finish();
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, syncPixel);
+      };
 
-    report(2, 5, 'Тест 2/5: Лёгкая нейросеть Anime4K S (для ноутбуков)...');
-    await sleep(40);
-    const balancedMs = measure(8, () => runCnnStep(['Restore_CNN_Soft_S', 'Upscale_CNN_x2_S'], 1920, 1080));
+      const measure = (iters, fn) => {
+        for (let i = 0; i < 2; i++) fn();
+        gpuSync();
+        const t0 = performance.now();
+        for (let i = 0; i < iters; i++) fn();
+        gpuSync();
+        return Number(((performance.now() - t0) / iters).toFixed(2));
+      };
 
-    report(3, 5, 'Тест 3/5: Нейросеть Качество CNN L (2K)...');
-    await sleep(40);
-    const qualityMs = measure(5, () => runCnnStep(['Restore_CNN_Soft_L', 'Upscale_CNN_x2_L'], 2560, 1440));
+      report(1, 5, labelFor('benchStep1',
+        'Тест 1/5: Экономный режим (1 проход, Full HD)...',
+        'Test 1/5: Eco Fast mode (1-pass, Full HD)...'));
+      await sleep(40);
+      const fastMs = measure(12, () => drawFused(texCurr, 1.0, false, srcW, srcH, 1920, 1080));
 
-    report(4, 5, 'Тест 4/5: Нейросеть Ультра GAN + VL (2K максимум)...');
-    await sleep(40);
-    const ultraMs = measure(4, () => runCnnStep(['Restore_CNN_Soft_VL', 'Upscale_GAN_x2_M', 'Restore_CNN_Soft_S'], 2560, 1440));
+      report(2, 5, labelFor('benchStep2',
+        'Тест 2/5: Лёгкая нейросеть Anime4K S (для ноутбуков)...',
+        'Test 2/5: Light Anime4K S neural network (laptops)...'));
+      await sleep(40);
+      const balancedMs = measure(8, () => runCnnStep(['Restore_CNN_Soft_S', 'Upscale_CNN_x2_S'], 1920, 1080));
 
-    report(5, 5, 'Тест 5/5: Плавность видео 60 FPS + нейросеть...');
-    await sleep(40);
-    const flowMs = measure(6, () => {
-      drawFlow();
-      runCnnStep(['Restore_CNN_Soft_S', 'Upscale_CNN_x2_S'], 1920, 1080);
-    });
+      report(3, 5, labelFor('benchStep3',
+        'Тест 3/5: Нейросеть Качество CNN L (2K)...',
+        'Test 3/5: Quality CNN L neural network (2K)...'));
+      await sleep(40);
+      const qualityMs = measure(5, () => runCnnStep(['Restore_CNN_Soft_L', 'Upscale_CNN_x2_L'], 2560, 1440));
 
-    cnnRunner.destroy();
-    [texPrev, texCurr, texMid].forEach(t => gl.deleteTexture(t));
-    gl.deleteFramebuffer(fboMid);
-    gl.deleteProgram(pFused);
-    gl.deleteProgram(pInterp);
-    gl.deleteBuffer(vbo);
-    gl.deleteVertexArray(vao);
+      report(4, 5, labelFor('benchStep4',
+        'Тест 4/5: Нейросеть Ультра GAN + VL (2K максимум)...',
+        'Test 4/5: Ultra GAN + VL neural network (2K max)...'));
+      await sleep(40);
+      const ultraMs = measure(4, () => runCnnStep(['Restore_CNN_Soft_VL', 'Upscale_GAN_x2_M', 'Restore_CNN_Soft_S'], 2560, 1440));
 
-    const scores = { fastMs, balancedMs, qualityMs, ultraMs, flowMs };
-    const conf = root.AniPureConfig || root.LumaScaleConfig;
-    const classification = conf.classifyBenchmarkResult(scores);
+      report(5, 5, labelFor('benchStep5',
+        'Тест 5/5: Плавность видео 60 FPS + нейросеть...',
+        'Test 5/5: 60 FPS motion interpolation + neural network...'));
+      await sleep(40);
+      const flowMs = measure(6, () => {
+        drawFlow();
+        runCnnStep(['Restore_CNN_Soft_S', 'Upscale_CNN_x2_S'], 1920, 1080);
+      });
 
-    return {
-      renderer,
-      vendor,
-      maxTexSize,
-      cnnSupported: cnnRunner.supported,
-      scores,
-      ...classification,
-      testedAt: new Date().toISOString()
-    };
+      const scores = { fastMs, balancedMs, qualityMs, ultraMs, flowMs };
+      const conf = root.AniPureConfig || root.LumaScaleConfig;
+      const classification = conf.classifyBenchmarkResult(scores, lang);
+
+      return {
+        renderer,
+        vendor,
+        maxTexSize,
+        cnnSupported,
+        scores,
+        ...classification,
+        testedAt: new Date().toISOString()
+      };
+    } finally {
+      if (cnnRunner) cnnRunner.destroy();
+      [texPrev, texCurr, texMid].forEach(t => { if (t) gl.deleteTexture(t); });
+      if (fboMid) gl.deleteFramebuffer(fboMid);
+      if (pFused) gl.deleteProgram(pFused);
+      if (pInterp) gl.deleteProgram(pInterp);
+      if (vbo) gl.deleteBuffer(vbo);
+      if (vao) gl.deleteVertexArray(vao);
+    }
   }
 
   if (typeof module !== 'undefined' && module.exports) {

@@ -8,6 +8,7 @@
 
   let settings = Config.mergeSettings(null);
   let lastBenchResult = null;
+  let persistQueue = Promise.resolve();
 
   const els = {
     html: document.documentElement,
@@ -39,15 +40,47 @@
     resetDefaultsBtn: document.getElementById('resetDefaultsBtn')
   };
 
+  function setSliderTrackFill(input) {
+    if (!input) return;
+    const min = Number(input.min || 0);
+    const max = Number(input.max || 100);
+    const val = Number(input.value || 0);
+    const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+    input.style.setProperty('--pct', pct.toFixed(1) + '%');
+  }
+
   function persist(patch) {
-    settings = Config.mergeSettings({ ...settings, ...patch });
+    settings = Config.mergeSettings({
+      ...settings,
+      ...patch,
+      customParams: {
+        ...(settings.customParams || {}),
+        ...(patch.customParams || {})
+      }
+    });
     renderSettings();
     if (hasChrome) {
-      chrome.storage.local.set({
-        anipureSettings: settings,
-        lumascaleSettings: settings
-      });
-      chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings }).catch(() => {});
+      persistQueue = persistQueue.then(() => new Promise((resolve) => {
+        chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
+          const stored = (res && (res.anipureSettings || res.lumascaleSettings)) || {};
+          const next = Config.mergeSettings({
+            ...stored,
+            ...patch,
+            customParams: {
+              ...(stored.customParams || {}),
+              ...(patch.customParams || {})
+            }
+          });
+          settings = next;
+          chrome.storage.local.set({
+            anipureSettings: next,
+            lumascaleSettings: next
+          }, () => {
+            chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings: next }).catch(() => {});
+            resolve();
+          });
+        });
+      })).catch(() => {});
     } else {
       try {
         localStorage.setItem('anipureSettings', JSON.stringify(settings));
@@ -65,7 +98,9 @@
     const theme = settings.theme === 'light' ? 'light' : 'amoled';
     els.html.setAttribute('data-theme', theme);
     els.themeBtns.forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.themeSet === theme);
+      const isAct = btn.dataset.themeSet === theme;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', String(isAct));
     });
 
     els.optPlayerBtn.checked = settings.showPlayerButton;
@@ -74,17 +109,21 @@
     const cutPct = Math.round(settings.sceneCutThreshold * 100);
     els.optSceneCut.value = cutPct;
     els.sceneCutVal.textContent = cutPct + '%';
+    setSliderTrackFill(els.optSceneCut);
 
     const flowPct = Math.round(settings.interpolationStrength * 100);
     els.optFlowStr.value = flowPct;
     els.flowStrVal.textContent = flowPct + '%';
+    setSliderTrackFill(els.optFlowStr);
 
     renderWhitelist();
   }
 
   function renderWhitelist() {
     const lang = I18n ? I18n.resolveLanguage(settings.language) : 'ru';
-    els.whitelistContainer.innerHTML = '';
+    while (els.whitelistContainer.firstChild) {
+      els.whitelistContainer.removeChild(els.whitelistContainer.firstChild);
+    }
     if (!settings.whitelist || settings.whitelist.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
@@ -123,12 +162,6 @@
       row.appendChild(delBtn);
       els.whitelistContainer.appendChild(row);
     });
-  }
-
-  function escapeHtml(str) {
-    return String(str).replace(/[&<>"']/g, ch => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    }[ch]));
   }
 
   function renderBenchmarkResult(res) {
@@ -192,7 +225,7 @@
         const pct = Math.round((step / total) * 100);
         els.progressFill.style.width = Math.max(8, pct) + '%';
         els.progressLabel.textContent = label;
-      });
+      }, settings.language);
 
       els.progressFill.style.width = '100%';
       els.progressLabel.textContent = lang === 'ru' ? 'Проверка видеокарты завершена.' : 'GPU benchmark complete.';
@@ -260,6 +293,17 @@
     if (hasChrome) {
       chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
         finishInit(res ? (res.anipureSettings || res.lumascaleSettings) : null);
+      });
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+        const nextRaw = changes.anipureSettings
+          ? changes.anipureSettings.newValue
+          : (changes.lumascaleSettings ? changes.lumascaleSettings.newValue : null);
+        if (nextRaw) {
+          settings = Config.mergeSettings(nextRaw);
+          renderSettings();
+          if (settings.gpuProfile) renderBenchmarkResult(settings.gpuProfile);
+        }
       });
     } else {
       let saved = null;

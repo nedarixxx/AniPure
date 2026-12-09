@@ -187,8 +187,10 @@ async function run() {
       const verLink = document.querySelector('.brand-ver');
       const brandVersionText = verLink ? verLink.textContent.trim() : '';
       const brandVersionHref = verLink ? verLink.getAttribute('href') : '';
+      const customBadge = document.getElementById('modeCustomBadge');
+      const customBadgeVisible = Boolean(customBadge && !customBadge.hidden);
 
-      return { amoledBg, overflowX, anyClipped, modeCards, colorCount, cpDesc, playerBtnChecked, casText, skipChecked, skipDurationVal, skipHotkeyVal, brandVersionText, brandVersionHref };
+      return { amoledBg, overflowX, anyClipped, modeCards, colorCount, cpDesc, playerBtnChecked, casText, skipChecked, skipDurationVal, skipHotkeyVal, brandVersionText, brandVersionHref, customBadgeVisible };
     })()`);
 
     // Capture screenshot of Tab 2 ("Цвет и текст") in AMOLED theme
@@ -204,8 +206,11 @@ async function run() {
     if (popupCheck.amoledBg !== 'rgb(0, 0, 0)') throw new Error('AMOLED background is not true black: ' + popupCheck.amoledBg);
     if (lightBg !== 'rgb(255, 255, 255)') throw new Error('Light background is not white: ' + lightBg);
     if (popupCheck.overflowX || popupCheck.anyClipped) throw new Error('Popup UI overflow/clipping detected');
-    if (popupCheck.brandVersionText !== '0.3.0' || popupCheck.brandVersionHref !== 'https://github.com/nedarixxx/AniPure') {
+    if (popupCheck.brandVersionText !== '0.4.0' || popupCheck.brandVersionHref !== 'https://github.com/nedarixxx/AniPure') {
       throw new Error('Brand version link check failed: ' + JSON.stringify(popupCheck));
+    }
+    if (!popupCheck.customBadgeVisible) {
+      throw new Error('Custom mode badge did not appear after adjusting slider: ' + JSON.stringify(popupCheck));
     }
     if (popupCheck.modeCards < 6 || popupCheck.colorCount !== 6 || !popupCheck.playerBtnChecked || popupCheck.casText !== '60%' || !popupCheck.skipChecked || !popupCheck.skipDurationVal.includes('85') || popupCheck.skipHotkeyVal !== 'Alt+X') {
       throw new Error('New popup controls failed: ' + JSON.stringify(popupCheck));

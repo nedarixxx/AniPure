@@ -6,6 +6,11 @@
   background: transparent !important;
 }
 
+.anipure-canvas.ls-sub-safe,
+.lumascale-canvas.ls-sub-safe {
+  z-index: 1 !important;
+}
+
 .ls-hidden,
 *.ls-hidden,
 .anipure-pill-btn.ls-hidden,
@@ -19,7 +24,7 @@
 .anipure-overlay-controls,
 .lumascale-overlay-controls {
   position: absolute !important;
-  top: 12px !important;
+  top: var(--anipure-top-offset, 12px) !important;
   right: 12px !important;
   z-index: 2147483647 !important;
   display: flex !important;
@@ -84,10 +89,10 @@
 
 .anipure-pill-btn.ls-active,
 .lumascale-pill-btn.ls-active {
-  background: rgba(10, 24, 19, 0.90) !important;
-  border-color: rgba(16, 185, 129, 0.78) !important;
+  background: rgba(9, 25, 20, 0.92) !important;
+  border-color: rgba(16, 185, 129, 0.82) !important;
   color: #ffffff !important;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(16, 185, 129, 0.22) !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(16, 185, 129, 0.22), inset 0 1px 0 rgba(16, 185, 129, 0.26) !important;
 }
 
 .anipure-hud,

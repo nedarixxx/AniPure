@@ -10,7 +10,9 @@
 
       this.gl = null;
       this.programs = {};
+      this.uniforms = { fused: {}, interp: {} };
       this.vao = null;
+      this.quadBuffer = null;
       this.textures = {};
       this.fbos = {};
       this.cnnRunner = null;
@@ -23,7 +25,9 @@
 
       this.running = false;
       this.destroyed = false;
+      this.contextLost = false;
       this.corsBlocked = false;
+      this.drmProtected = Boolean(videoEl && videoEl.mediaKeys);
 
       // Frame tracking & optical flow timing
       this.hasPrevFrame = false;
@@ -45,6 +49,57 @@
       this.overBudgetStreak = 0;
       this.gpuRenderer = 'WebGL2';
 
+      this._boundContextLost = (e) => {
+        e.preventDefault();
+        this.contextLost = true;
+        this.stop();
+        if (this.callbacks.onContextLost) this.callbacks.onContextLost();
+      };
+      this._boundContextRestored = () => {
+        if (this.destroyed) return;
+        try {
+          this.contextLost = false;
+          this.srcW = 0;
+          this.srcH = 0;
+          this.outW = 0;
+          this.outH = 0;
+          this.hasPrevFrame = false;
+          this._initGL();
+          if (this.callbacks.onContextRestored) this.callbacks.onContextRestored();
+        } catch (_) {
+          this.contextLost = true;
+        }
+      };
+      this._boundVideoPlay = () => {
+        if (this.running && !this.destroyed && !this.contextLost && this.rafId === null) {
+          const eff = root.LumaScaleConfig.resolveEffectiveParams(this.settings);
+          const useRvfc = typeof this.video.requestVideoFrameCallback === 'function';
+          if (eff.targetFps > 0 || !useRvfc) {
+            this._startRafLoop(eff, useRvfc);
+          }
+        }
+      };
+      this._boundVisChange = () => {
+        if (document.hidden) {
+          if (this.rafId !== null) {
+            cancelAnimationFrame(this.rafId);
+            this.rafId = null;
+          }
+        } else if (this.running && !this.destroyed && !this.contextLost) {
+          this._boundVideoPlay();
+          if (this.video.readyState >= 2) {
+            this.refreshCurrentFrame();
+          }
+        }
+      };
+
+      this.canvas.addEventListener('webglcontextlost', this._boundContextLost, false);
+      this.canvas.addEventListener('webglcontextrestored', this._boundContextRestored, false);
+      this.video.addEventListener('play', this._boundVideoPlay);
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', this._boundVisChange);
+      }
+
       this._initGL();
     }
 
@@ -55,7 +110,7 @@
         antialias: false,
         depth: false,
         stencil: false,
-        preserveDrawingBuffer: true,
+        preserveDrawingBuffer: false,
         desynchronized: true,
         powerPreference: (tier === 'ultra' || tier === 'quality') ? 'high-performance' : 'default'
       });
@@ -75,6 +130,19 @@
       const sh = root.LumaScaleShaders;
       this.programs.fused = this._createProgram(sh.QUAD_VERTEX_SHADER, sh.LUMA_FUSED_FRAG_SHADER);
       this.programs.interp = this._createProgram(sh.QUAD_VERTEX_SHADER, sh.INTERPOLATION_FRAG_SHADER);
+
+      // Cache uniform locations once to avoid ~20 driver lookups per frame
+      this.uniforms.interp = this._cacheUniforms(this.programs.interp, [
+        'uPrevTex', 'uCurrTex', 'uFlipY', 'uOrigFlipY',
+        'uTexelSize', 'uAlpha', 'uMotionStrength', 'uSceneCutThreshold'
+      ]);
+      this.uniforms.fused = this._cacheUniforms(this.programs.fused, [
+        'uTex', 'uOrigTex', 'uFlipY', 'uOrigFlipY',
+        'uIsPreUpscaled', 'uIsCnnOutput', 'uTexelSize', 'uOrigTexelSize',
+        'uCasStrength', 'uLineEnhance', 'uDebandStrength', 'uDeringStrength',
+        'uBlackLevelFix', 'uVibrance', 'uColorProfile', 'uAntiFlash',
+        'uVignette', 'uSplitScreen', 'uSplitPos'
+      ]);
 
       const vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
@@ -99,6 +167,14 @@
       if (root.LumaScaleCNNRunner && root.LumaScaleAnime4KModels) {
         this.cnnRunner = new root.LumaScaleCNNRunner.Anime4KCNNRunner(gl, this.vao);
       }
+    }
+
+    _cacheUniforms(prog, names) {
+      const map = {};
+      for (const name of names) {
+        map[name] = this.gl.getUniformLocation(prog, name);
+      }
+      return map;
     }
 
     _compileShader(type, src) {
@@ -185,17 +261,31 @@
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
 
+    resetFrame() {
+      this.hasPrevFrame = false;
+      this.lastVideoTime = -1;
+      this.corsBlocked = false;
+      this.drmProtected = Boolean(this.video && this.video.mediaKeys);
+      if (this.gl && !this.contextLost) {
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+    }
+
     refreshCurrentFrame() {
-      if (!this.running || this.destroyed) return;
+      if (!this.running || this.destroyed || this.contextLost) return;
       if (this._captureNewVideoFrame(performance.now())) {
         this.renderFrame(1.0, false);
       }
     }
 
     captureCleanScreenshot() {
-      if (!this.gl || this.destroyed || !this.hasPrevFrame || this.corsBlocked) {
+      if (!this.gl || this.destroyed || this.contextLost || !this.hasPrevFrame || this.corsBlocked || this.drmProtected) {
         return Promise.reject(new Error('Видеопоток недоступен'));
       }
+      // Render synchronously right before toBlob() so preserveDrawingBuffer can stay false
       this.renderFrame(1.0, false);
       return new Promise((resolve, reject) => {
         this.canvas.toBlob((blob) => {
@@ -210,7 +300,7 @@
       this.settings = root.LumaScaleConfig.mergeSettings(newSettings);
       this.overBudgetStreak = 0;
 
-      if (this.running) {
+      if (this.running && !this.contextLost) {
         const nextInterp = this.settings.interpolation;
         if (prevInterp !== nextInterp) {
           this._restartLoop();
@@ -221,7 +311,7 @@
     }
 
     start() {
-      if (this.running || this.destroyed) return;
+      if (this.running || this.destroyed || this.contextLost) return;
       this.running = true;
       this._startLoops();
     }
@@ -244,49 +334,61 @@
       this._startLoops();
     }
 
+    _startRafLoop(eff, useRvfc) {
+      if (this.rafId !== null) return;
+      const onRaf = (now) => {
+        this.rafId = null;
+        if (!this.running || this.destroyed || this.contextLost) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        // Stop spinning 60Hz rAF while video is paused (resumes on 'play' event)
+        if (this.video.paused) return;
+
+        if (!useRvfc) {
+          if (this.video.currentTime !== this.lastVideoTime) {
+            this.lastVideoTime = this.video.currentTime;
+            this._captureNewVideoFrame(now);
+            if (eff.targetFps === 0) {
+              this.renderFrame(1.0, false);
+            }
+          }
+        }
+
+        if (eff.targetFps > 0 && this.hasPrevFrame) {
+          const minFrameDelta = 1000 / eff.targetFps;
+          if (now - this.lastDrawTimestamp >= minFrameDelta * 0.88) {
+            const elapsed = now - this.lastFrameTimestamp;
+            const alpha = root.LumaScaleConfig.clamp(elapsed / Math.max(16, this.estimatedVideoIntervalMs), 0.0, 1.0);
+            this.renderFrame(alpha, true);
+            this.lastDrawTimestamp = now;
+          }
+        }
+
+        this.rafId = requestAnimationFrame(onRaf);
+      };
+      this.rafId = requestAnimationFrame(onRaf);
+    }
+
     _startLoops() {
       const eff = root.LumaScaleConfig.resolveEffectiveParams(this.settings);
       const useRvfc = typeof this.video.requestVideoFrameCallback === 'function';
 
       if (useRvfc) {
         const onVideoFrame = (now) => {
-          if (!this.running || this.destroyed) return;
-          this._captureNewVideoFrame(now);
-          if (eff.targetFps === 0) {
-            this.renderFrame(1.0, false);
+          this.rvfcId = null;
+          if (!this.running || this.destroyed || this.contextLost) return;
+          if (typeof document === 'undefined' || !document.hidden) {
+            this._captureNewVideoFrame(now);
+            if (eff.targetFps === 0) {
+              this.renderFrame(1.0, false);
+            }
           }
           this.rvfcId = this.video.requestVideoFrameCallback(onVideoFrame);
         };
         this.rvfcId = this.video.requestVideoFrameCallback(onVideoFrame);
       }
 
-      if (eff.targetFps > 0 || !useRvfc) {
-        const onRaf = (now) => {
-          if (!this.running || this.destroyed) return;
-
-          if (!useRvfc) {
-            if (this.video.currentTime !== this.lastVideoTime) {
-              this.lastVideoTime = this.video.currentTime;
-              this._captureNewVideoFrame(now);
-              if (eff.targetFps === 0) {
-                this.renderFrame(1.0, false);
-              }
-            }
-          }
-
-          if (eff.targetFps > 0 && !this.video.paused && this.hasPrevFrame) {
-            const minFrameDelta = 1000 / eff.targetFps;
-            if (now - this.lastDrawTimestamp >= minFrameDelta * 0.88) {
-              const elapsed = now - this.lastFrameTimestamp;
-              const alpha = root.LumaScaleConfig.clamp(elapsed / Math.max(16, this.estimatedVideoIntervalMs), 0.0, 1.0);
-              this.renderFrame(alpha, true);
-              this.lastDrawTimestamp = now;
-            }
-          }
-
-          this.rafId = requestAnimationFrame(onRaf);
-        };
-        this.rafId = requestAnimationFrame(onRaf);
+      if ((eff.targetFps > 0 || !useRvfc) && !this.video.paused && (typeof document === 'undefined' || !document.hidden)) {
+        this._startRafLoop(eff, useRvfc);
       }
 
       if (this.video.readyState >= 2) {
@@ -296,7 +398,12 @@
     }
 
     _captureNewVideoFrame(now) {
-      if (!this.video || this.video.readyState < 2) return false;
+      if (!this.video || this.video.readyState < 2 || this.contextLost) return false;
+      if (this.video.mediaKeys) {
+        this.drmProtected = true;
+        if (this.callbacks.onDrmDetected) this.callbacks.onDrmDetected();
+        return false;
+      }
       if (!this._ensureDimensions()) return false;
 
       if (this.lastFrameTimestamp > 0) {
@@ -341,7 +448,7 @@
     }
 
     renderFrame(alpha, useInterpolation) {
-      if (!this.gl || this.destroyed || !this.hasPrevFrame || this.corsBlocked) return;
+      if (!this.gl || this.destroyed || this.contextLost || !this.hasPrevFrame || this.corsBlocked || this.drmProtected) return;
       if (!this._ensureDimensions()) return;
 
       const t0 = performance.now();
@@ -357,24 +464,25 @@
 
       if (useInterpolation && eff.targetFps > 0 && alpha < 0.98) {
         const prog = this.programs.interp;
+        const uI = this.uniforms.interp;
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos.interp);
         gl.viewport(0, 0, this.srcW, this.srcH);
         gl.useProgram(prog);
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.textures.prev);
-        gl.uniform1i(gl.getUniformLocation(prog, 'uPrevTex'), 0);
+        gl.uniform1i(uI.uPrevTex, 0);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.textures.curr);
-        gl.uniform1i(gl.getUniformLocation(prog, 'uCurrTex'), 1);
+        gl.uniform1i(uI.uCurrTex, 1);
 
-        gl.uniform1f(gl.getUniformLocation(prog, 'uFlipY'), 1.0);
-        gl.uniform1f(gl.getUniformLocation(prog, 'uOrigFlipY'), 1.0);
-        gl.uniform2f(gl.getUniformLocation(prog, 'uTexelSize'), srcTexel[0], srcTexel[1]);
-        gl.uniform1f(gl.getUniformLocation(prog, 'uAlpha'), alpha);
-        gl.uniform1f(gl.getUniformLocation(prog, 'uMotionStrength'), eff.interpolationStrength);
-        gl.uniform1f(gl.getUniformLocation(prog, 'uSceneCutThreshold'), eff.sceneCutThreshold);
+        gl.uniform1f(uI.uFlipY, 1.0);
+        gl.uniform1f(uI.uOrigFlipY, 1.0);
+        gl.uniform2f(uI.uTexelSize, srcTexel[0], srcTexel[1]);
+        gl.uniform1f(uI.uAlpha, alpha);
+        gl.uniform1f(uI.uMotionStrength, eff.interpolationStrength);
+        gl.uniform1f(uI.uSceneCutThreshold, eff.sceneCutThreshold);
 
         gl.drawArrays(gl.TRIANGLES, 0, 6);
         workingTex = this.textures.interp;
@@ -412,6 +520,7 @@
 
       // Step 2: Final Output Pass (Clamp Highlights + optional CAS/Black/Vibrance + Split-Screen)
       const fProg = this.programs.fused;
+      const uF = this.uniforms.fused;
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.outW, this.outH);
       gl.useProgram(fProg);
@@ -419,29 +528,29 @@
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, finalTex);
-      gl.uniform1i(gl.getUniformLocation(fProg, 'uTex'), 0);
+      gl.uniform1i(uF.uTex, 0);
 
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, origForSplitTex);
-      gl.uniform1i(gl.getUniformLocation(fProg, 'uOrigTex'), 1);
+      gl.uniform1i(uF.uOrigTex, 1);
 
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uFlipY'), finalFlipY);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uOrigFlipY'), origIsFlipped ? 1.0 : 0.0);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uIsPreUpscaled'), isCnn ? 1.0 : 0.0);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uIsCnnOutput'), isCnn ? 1.0 : 0.0);
-      gl.uniform2f(gl.getUniformLocation(fProg, 'uTexelSize'), finalTexelW, finalTexelH);
-      gl.uniform2f(gl.getUniformLocation(fProg, 'uOrigTexelSize'), srcTexel[0], srcTexel[1]);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uCasStrength'), eff.casStrength);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uLineEnhance'), eff.lineEnhance);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uDebandStrength'), isCnn ? 0.0 : eff.debandStrength);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uDeringStrength'), eff.deringStrength);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uBlackLevelFix'), eff.blackLevelFix ? 1.0 : 0.0);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uVibrance'), eff.vibrance);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uColorProfile'), eff.colorProfileIndex);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uAntiFlash'), eff.antiFlash ? 1.0 : 0.0);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uVignette'), eff.vignette || 0.0);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uSplitScreen'), this.settings.splitScreen ? 1.0 : 0.0);
-      gl.uniform1f(gl.getUniformLocation(fProg, 'uSplitPos'), this.settings.splitPosition);
+      gl.uniform1f(uF.uFlipY, finalFlipY);
+      gl.uniform1f(uF.uOrigFlipY, origIsFlipped ? 1.0 : 0.0);
+      gl.uniform1f(uF.uIsPreUpscaled, isCnn ? 1.0 : 0.0);
+      gl.uniform1f(uF.uIsCnnOutput, isCnn ? 1.0 : 0.0);
+      gl.uniform2f(uF.uTexelSize, finalTexelW, finalTexelH);
+      gl.uniform2f(uF.uOrigTexelSize, srcTexel[0], srcTexel[1]);
+      gl.uniform1f(uF.uCasStrength, eff.casStrength);
+      gl.uniform1f(uF.uLineEnhance, eff.lineEnhance);
+      gl.uniform1f(uF.uDebandStrength, isCnn ? 0.0 : eff.debandStrength);
+      gl.uniform1f(uF.uDeringStrength, eff.deringStrength);
+      gl.uniform1f(uF.uBlackLevelFix, eff.blackLevelFix ? 1.0 : 0.0);
+      gl.uniform1f(uF.uVibrance, eff.vibrance);
+      gl.uniform1f(uF.uColorProfile, eff.colorProfileIndex);
+      gl.uniform1f(uF.uAntiFlash, eff.antiFlash ? 1.0 : 0.0);
+      gl.uniform1f(uF.uVignette, eff.vignette || 0.0);
+      gl.uniform1f(uF.uSplitScreen, this.settings.splitScreen ? 1.0 : 0.0);
+      gl.uniform1f(uF.uSplitPos, this.settings.splitPosition);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.bindVertexArray(null);
@@ -497,13 +606,20 @@
         interpolation: this.settings.interpolation,
         cnnActive: Boolean(this.cnnRunner && this.cnnRunner.supported),
         gpuRenderer: this.gpuRenderer,
-        corsBlocked: this.corsBlocked
+        corsBlocked: this.corsBlocked,
+        drmProtected: this.drmProtected
       };
     }
 
     destroy() {
       this.stop();
       this.destroyed = true;
+      this.canvas.removeEventListener('webglcontextlost', this._boundContextLost, false);
+      this.canvas.removeEventListener('webglcontextrestored', this._boundContextRestored, false);
+      this.video.removeEventListener('play', this._boundVideoPlay);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this._boundVisChange);
+      }
       if (this.cnnRunner) {
         this.cnnRunner.destroy();
         this.cnnRunner = null;
