@@ -6,9 +6,12 @@
   const I18n = window.AniPureI18n || window.LumaScaleI18n;
   const hasChrome = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local;
 
-  let settings = Config.mergeSettings(null);
+  // Keep committed storage snapshot separate from pending local patches
+  let committedSettings = Config.mergeSettings(null);
+  let settings = committedSettings;
   let lastBenchResult = null;
   let persistQueue = Promise.resolve();
+  const pendingPatches = [];
 
   const els = {
     html: document.documentElement,
@@ -31,6 +34,7 @@
     applyRecBtn: document.getElementById('applyRecBtn'),
     appliedNote: document.getElementById('appliedNote'),
     optPlayerBtn: document.getElementById('optPlayerBtn'),
+    optAutoEnable: document.getElementById('optAutoEnable'),
     optAutoThrottle: document.getElementById('optAutoThrottle'),
     optSceneCut: document.getElementById('optSceneCut'),
     sceneCutVal: document.getElementById('sceneCutVal'),
@@ -39,6 +43,27 @@
     whitelistContainer: document.getElementById('whitelistContainer'),
     resetDefaultsBtn: document.getElementById('resetDefaultsBtn')
   };
+
+  function applyPatch(base, patch) {
+    if (!patch) return base;
+    return Config.mergeSettings({
+      ...base,
+      ...patch,
+      customParams: {
+        ...(base.customParams || {}),
+        ...(patch.customParams || {})
+      }
+    });
+  }
+
+  function recomputeOptimisticSettings() {
+    let acc = committedSettings;
+    for (let i = 0; i < pendingPatches.length; i++) {
+      acc = applyPatch(acc, pendingPatches[i]);
+    }
+    settings = acc;
+    return settings;
+  }
 
   function setSliderTrackFill(input) {
     if (!input) return;
@@ -50,41 +75,36 @@
   }
 
   function persist(patch) {
-    settings = Config.mergeSettings({
-      ...settings,
-      ...patch,
-      customParams: {
-        ...(settings.customParams || {}),
-        ...(patch.customParams || {})
-      }
-    });
+    pendingPatches.push(patch);
+    recomputeOptimisticSettings();
     renderSettings();
     if (hasChrome) {
       persistQueue = persistQueue.then(() => new Promise((resolve) => {
         chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
-          const stored = (res && (res.anipureSettings || res.lumascaleSettings)) || {};
-          const next = Config.mergeSettings({
-            ...stored,
-            ...patch,
-            customParams: {
-              ...(stored.customParams || {}),
-              ...(patch.customParams || {})
-            }
-          });
-          settings = next;
-          chrome.storage.local.set({
-            anipureSettings: next,
-            lumascaleSettings: next
-          }, () => {
+          const stored = (res && (res.anipureSettings || res.lumascaleSettings)) || committedSettings;
+          const next = applyPatch(stored, patch);
+          chrome.storage.local.set({ anipureSettings: next }, () => {
+            committedSettings = next;
+            const idx = pendingPatches.indexOf(patch);
+            if (idx !== -1) pendingPatches.splice(idx, 1);
+            recomputeOptimisticSettings();
             chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings: next }).catch(() => {});
             resolve();
           });
         });
-      })).catch(() => {});
+      })).catch(() => {
+        const idx = pendingPatches.indexOf(patch);
+        if (idx !== -1) pendingPatches.splice(idx, 1);
+        recomputeOptimisticSettings();
+      });
     } else {
+      const next = applyPatch(committedSettings, patch);
+      committedSettings = next;
+      const idx = pendingPatches.indexOf(patch);
+      if (idx !== -1) pendingPatches.splice(idx, 1);
+      recomputeOptimisticSettings();
       try {
-        localStorage.setItem('anipureSettings', JSON.stringify(settings));
-        localStorage.setItem('lumascaleSettings', JSON.stringify(settings));
+        localStorage.setItem('anipureSettings', JSON.stringify(next));
       } catch (_) {}
     }
   }
@@ -104,6 +124,7 @@
     });
 
     els.optPlayerBtn.checked = settings.showPlayerButton;
+    if (els.optAutoEnable) els.optAutoEnable.checked = Boolean(settings.autoEnable);
     els.optAutoThrottle.checked = settings.autoThrottle;
 
     const cutPct = Math.round(settings.sceneCutThreshold * 100);
@@ -258,6 +279,12 @@
       persist({ showPlayerButton: els.optPlayerBtn.checked });
     });
 
+    if (els.optAutoEnable) {
+      els.optAutoEnable.addEventListener('change', () => {
+        persist({ autoEnable: els.optAutoEnable.checked });
+      });
+    }
+
     els.optAutoThrottle.addEventListener('change', () => {
       persist({ autoThrottle: els.optAutoThrottle.checked });
     });
@@ -280,7 +307,8 @@
   function init() {
     bindEvents();
     const finishInit = (saved) => {
-      settings = Config.mergeSettings(saved);
+      committedSettings = Config.mergeSettings(saved);
+      recomputeOptimisticSettings();
       renderSettings();
       if (settings.gpuProfile) {
         renderBenchmarkResult(settings.gpuProfile);
@@ -300,7 +328,8 @@
           ? changes.anipureSettings.newValue
           : (changes.lumascaleSettings ? changes.lumascaleSettings.newValue : null);
         if (nextRaw) {
-          settings = Config.mergeSettings(nextRaw);
+          committedSettings = Config.mergeSettings(nextRaw);
+          recomputeOptimisticSettings();
           renderSettings();
           if (settings.gpuProfile) renderBenchmarkResult(settings.gpuProfile);
         }

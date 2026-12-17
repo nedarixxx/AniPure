@@ -20,330 +20,8 @@ void main() {
 }
 `;
 
-  // Anime4K Pass 1 (at Target Resolution outW x outH):
-  // Catmull-Rom 5-tap Bicubic Upscale + Bilateral De-block/De-band + Anime4K Darken Lines + Luma in .a
-  const ANIME4K_PREPARE_FRAG_SHADER = `#version 300 es
-precision highp float;
-
-in vec2 vUv;
-uniform sampler2D uTex;
-uniform vec2 uSrcTexelSize;
-uniform float uDebandStrength;
-uniform float uLineDarken;
-
-out vec4 fragColor;
-
-float getLuma(vec3 c) {
-  return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-
-vec3 sampleBicubic5Tap(sampler2D tex, vec2 uv, vec2 texelSize) {
-  vec2 texSize = 1.0 / texelSize;
-  vec2 samplePos = uv * texSize;
-  vec2 tc1 = floor(samplePos - 0.5) + 0.5;
-  vec2 f = samplePos - tc1;
-  vec2 f2 = f * f;
-  vec2 f3 = f2 * f;
-
-  vec2 w0 = f2 - 0.5 * (f3 + f);
-  vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-  vec2 w3 = 0.5 * (f3 - f2);
-  vec2 w2 = 1.0 - w0 - w1 - w3;
-
-  vec2 w12 = w1 + w2;
-  vec2 offset12 = w2 / max(w12, vec2(0.0001));
-
-  vec2 tc0  = (tc1 - 1.0) * texelSize;
-  vec2 tc3  = (tc1 + 2.0) * texelSize;
-  vec2 tc12 = (tc1 + offset12) * texelSize;
-
-  vec3 s0 = texture(tex, vec2(tc12.x, tc0.y)).rgb  * (w12.x * w0.y);
-  vec3 s1 = texture(tex, vec2(tc0.x,  tc12.y)).rgb * (w0.x  * w12.y);
-  vec3 s2 = texture(tex, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y);
-  vec3 s3 = texture(tex, vec2(tc3.x,  tc12.y)).rgb * (w3.x  * w12.y);
-  vec3 s4 = texture(tex, vec2(tc12.x, tc3.y)).rgb  * (w12.x * w3.y);
-
-  float norm = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
-  return clamp((s0 + s1 + s2 + s3 + s4) / max(norm, 0.0001), 0.0, 1.0);
-}
-
-void main() {
-  vec2 tx = uSrcTexelSize;
-  vec3 c = sampleBicubic5Tap(uTex, vUv, tx);
-  float lC = getLuma(c);
-
-  // 1. Bilateral De-blocking & De-banding on source grid before line reconstruction
-  if (uDebandStrength > 0.01) {
-    vec2 wide = tx * 2.0;
-    vec3 w1 = texture(uTex, vUv + vec2( wide.x,  wide.y)).rgb;
-    vec3 w2 = texture(uTex, vUv + vec2(-wide.x,  wide.y)).rgb;
-    vec3 w3 = texture(uTex, vUv + vec2( wide.x, -wide.y)).rgb;
-    vec3 w4 = texture(uTex, vUv + vec2(-wide.x, -wide.y)).rgb;
-
-    float thresh = mix(0.025, 0.085, uDebandStrength);
-    float k1 = smoothstep(thresh, 0.0, abs(getLuma(w1) - lC));
-    float k2 = smoothstep(thresh, 0.0, abs(getLuma(w2) - lC));
-    float k3 = smoothstep(thresh, 0.0, abs(getLuma(w3) - lC));
-    float k4 = smoothstep(thresh, 0.0, abs(getLuma(w4) - lC));
-
-    vec3 smoothed = (c + w1 * k1 + w2 * k2 + w3 * k3 + w4 * k4) / (1.0 + k1 + k2 + k3 + k4);
-    c = mix(c, smoothed, uDebandStrength * 0.72);
-    lC = getLuma(c);
-  }
-
-  // 2. Anime4K Darken Lines (Difference-of-Gaussians ink emphasis)
-  if (uLineDarken > 0.01) {
-    vec2 d = tx * 1.15;
-    float blurL = (
-      getLuma(texture(uTex, vUv + vec2(-d.x, -d.y)).rgb) +
-      getLuma(texture(uTex, vUv + vec2( 0.0, -d.y)).rgb) * 2.0 +
-      getLuma(texture(uTex, vUv + vec2( d.x, -d.y)).rgb) +
-      getLuma(texture(uTex, vUv + vec2(-d.x,  0.0)).rgb) * 2.0 +
-      lC * 4.0 +
-      getLuma(texture(uTex, vUv + vec2( d.x,  0.0)).rgb) * 2.0 +
-      getLuma(texture(uTex, vUv + vec2(-d.x,  d.y)).rgb) +
-      getLuma(texture(uTex, vUv + vec2( 0.0,  d.y)).rgb) * 2.0 +
-      getLuma(texture(uTex, vUv + vec2( d.x,  d.y)).rgb)
-    ) / 16.0;
-
-    // Darken pixels that are darker than their local neighborhood (blurry anime outlines)
-    float diff = max(0.0, blurL - lC);
-    float darkenAmt = clamp(diff * uLineDarken * 2.4, 0.0, 0.35);
-    c = clamp(c - vec3(darkenAmt), 0.0, 1.0);
-    lC = getLuma(c);
-  }
-
-  fragColor = vec4(c, lC);
-}
-`;
-
-  // Anime4K Pass 2 (at Target Resolution outW x outH):
-  // Bloc97 8-Directional PushColor — thins blurry 720p dark outlines into HD/2K ink lines
-  const ANIME4K_PUSH_COLOR_FRAG_SHADER = `#version 300 es
-precision highp float;
-
-in vec2 vUv;
-uniform sampler2D uTex;
-uniform vec2 uTexelSize;
-uniform float uStrength;
-
-out vec4 fragColor;
-
-float min3(float a, float b, float c) { return min(a, min(b, c)); }
-float max3(float a, float b, float c) { return max(a, max(b, c)); }
-
-vec4 pushIfBrighter(vec4 mc, vec4 a, vec4 b, vec4 c, float str) {
-  vec4 avg = (a + b + c) / 3.0;
-  return mix(mc, avg, str);
-}
-
-void main() {
-  vec2 d = uTexelSize;
-  vec4 tl = texture(uTex, vUv + vec2(-d.x, -d.y));
-  vec4 tc = texture(uTex, vUv + vec2( 0.0, -d.y));
-  vec4 tr = texture(uTex, vUv + vec2( d.x, -d.y));
-  vec4 ml = texture(uTex, vUv + vec2(-d.x,  0.0));
-  vec4 mc = texture(uTex, vUv);
-  vec4 mr = texture(uTex, vUv + vec2( d.x,  0.0));
-  vec4 bl = texture(uTex, vUv + vec2(-d.x,  d.y));
-  vec4 bc = texture(uTex, vUv + vec2( 0.0,  d.y));
-  vec4 br = texture(uTex, vUv + vec2( d.x,  d.y));
-
-  vec4 lightest = mc;
-  float s = clamp(uStrength, 0.0, 0.85);
-
-  // Top & Bottom
-  float maxDark = max3(bl.a, bc.a, br.a);
-  float minLight = min3(tl.a, tc.a, tr.a);
-  if (minLight > mc.a && minLight > maxDark) {
-    lightest = pushIfBrighter(lightest, tl, tc, tr, s);
-  } else {
-    maxDark = max3(tl.a, tc.a, tr.a);
-    minLight = min3(bl.a, bc.a, br.a);
-    if (minLight > mc.a && minLight > maxDark) {
-      lightest = pushIfBrighter(lightest, bl, bc, br, s);
-    }
-  }
-
-  // Diagonal 1 (TR vs BL)
-  maxDark = max3(mc.a, ml.a, bc.a);
-  minLight = min3(tc.a, tr.a, mr.a);
-  if (minLight > maxDark) {
-    lightest = pushIfBrighter(lightest, tc, tr, mr, s);
-  } else {
-    maxDark = max3(mc.a, tc.a, mr.a);
-    minLight = min3(ml.a, bl.a, bc.a);
-    if (minLight > maxDark) {
-      lightest = pushIfBrighter(lightest, ml, bl, bc, s);
-    }
-  }
-
-  // Left & Right
-  maxDark = max3(tl.a, ml.a, bl.a);
-  minLight = min3(tr.a, mr.a, br.a);
-  if (minLight > mc.a && minLight > maxDark) {
-    lightest = pushIfBrighter(lightest, tr, mr, br, s);
-  } else {
-    maxDark = max3(tr.a, mr.a, br.a);
-    minLight = min3(tl.a, ml.a, bl.a);
-    if (minLight > mc.a && minLight > maxDark) {
-      lightest = pushIfBrighter(lightest, tl, ml, bl, s);
-    }
-  }
-
-  // Diagonal 2 (TL vs BR)
-  maxDark = max3(mc.a, tc.a, ml.a);
-  minLight = min3(bc.a, br.a, mr.a);
-  if (minLight > maxDark) {
-    lightest = pushIfBrighter(lightest, bc, br, mr, s);
-  } else {
-    maxDark = max3(mc.a, bc.a, mr.a);
-    minLight = min3(tl.a, tc.a, ml.a);
-    if (minLight > maxDark) {
-      lightest = pushIfBrighter(lightest, tl, tc, ml, s);
-    }
-  }
-
-  float newLuma = dot(lightest.rgb, vec3(0.2126, 0.7152, 0.0722));
-  fragColor = vec4(lightest.rgb, newLuma);
-}
-`;
-
-  // Anime4K Pass 3 (at Target Resolution outW x outH):
-  // Compute Sobel Gradient Magnitude into .a (inverted so higher sharpness = lower alpha, bloc97 convention)
-  const ANIME4K_GRADIENT_FRAG_SHADER = `#version 300 es
-precision highp float;
-
-in vec2 vUv;
-uniform sampler2D uTex;
-uniform vec2 uTexelSize;
-
-out vec4 fragColor;
-
-float getLuma(vec3 c) {
-  return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-
-void main() {
-  vec2 d = uTexelSize;
-  vec3 mc = texture(uTex, vUv).rgb;
-
-  float tl = getLuma(texture(uTex, vUv + vec2(-d.x, -d.y)).rgb);
-  float tc = getLuma(texture(uTex, vUv + vec2( 0.0, -d.y)).rgb);
-  float tr = getLuma(texture(uTex, vUv + vec2( d.x, -d.y)).rgb);
-  float ml = getLuma(texture(uTex, vUv + vec2(-d.x,  0.0)).rgb);
-  float mr = getLuma(texture(uTex, vUv + vec2( d.x,  0.0)).rgb);
-  float bl = getLuma(texture(uTex, vUv + vec2(-d.x,  d.y)).rgb);
-  float bc = getLuma(texture(uTex, vUv + vec2( 0.0,  d.y)).rgb);
-  float br = getLuma(texture(uTex, vUv + vec2( d.x,  d.y)).rgb);
-
-  float gx = (-tl - 2.0 * ml - bl) + (tr + 2.0 * mr + br);
-  float gy = (-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br);
-  float grad = clamp(sqrt(gx * gx + gy * gy), 0.0, 1.0);
-
-  fragColor = vec4(mc, 1.0 - grad);
-}
-`;
-
-  // Anime4K Pass 4 (at Target Resolution outW x outH):
-  // Bloc97 8-Directional PushGrad — collapses blurry edge ramps into sharp lines and clamps highlights
-  const ANIME4K_PUSH_GRAD_FRAG_SHADER = `#version 300 es
-precision highp float;
-
-in vec2 vUv;
-uniform sampler2D uTex;
-uniform vec2 uTexelSize;
-uniform float uStrength;
-
-out vec4 fragColor;
-
-float min3(float a, float b, float c) { return min(a, min(b, c)); }
-float max3(float a, float b, float c) { return max(a, max(b, c)); }
-
-vec4 pushGrad(vec4 mc, vec4 a, vec4 b, vec4 c, float str) {
-  vec4 avg = (a + b + c) / 3.0;
-  return mix(mc, avg, str);
-}
-
-void main() {
-  vec2 d = uTexelSize;
-  vec4 tl = texture(uTex, vUv + vec2(-d.x, -d.y));
-  vec4 tc = texture(uTex, vUv + vec2( 0.0, -d.y));
-  vec4 tr = texture(uTex, vUv + vec2( d.x, -d.y));
-  vec4 ml = texture(uTex, vUv + vec2(-d.x,  0.0));
-  vec4 mc = texture(uTex, vUv);
-  vec4 mr = texture(uTex, vUv + vec2( d.x,  0.0));
-  vec4 bl = texture(uTex, vUv + vec2(-d.x,  d.y));
-  vec4 bc = texture(uTex, vUv + vec2( 0.0,  d.y));
-  vec4 br = texture(uTex, vUv + vec2( d.x,  d.y));
-
-  vec4 res = mc;
-  float s = clamp(uStrength, 0.0, 0.95);
-
-  // Top & Bottom (lower .a means stronger edge gradient -> pull toward sharper side)
-  float maxG = max3(bl.a, bc.a, br.a);
-  float minG = min3(tl.a, tc.a, tr.a);
-  if (minG < mc.a && minG < maxG) {
-    res = pushGrad(res, tl, tc, tr, s);
-  } else {
-    maxG = max3(tl.a, tc.a, tr.a);
-    minG = min3(bl.a, bc.a, br.a);
-    if (minG < mc.a && minG < maxG) {
-      res = pushGrad(res, bl, bc, br, s);
-    }
-  }
-
-  // Diagonal 1 (TR vs BL)
-  maxG = max3(mc.a, ml.a, bc.a);
-  minG = min3(tc.a, tr.a, mr.a);
-  if (minG < maxG) {
-    res = pushGrad(res, tc, tr, mr, s);
-  } else {
-    maxG = max3(mc.a, tc.a, mr.a);
-    minG = min3(ml.a, bl.a, bc.a);
-    if (minG < maxG) {
-      res = pushGrad(res, ml, bl, bc, s);
-    }
-  }
-
-  // Left & Right
-  maxG = max3(tl.a, ml.a, bl.a);
-  minG = min3(tr.a, mr.a, br.a);
-  if (minG < mc.a && minG < maxG) {
-    res = pushGrad(res, tr, mr, br, s);
-  } else {
-    maxG = max3(tr.a, mr.a, br.a);
-    minG = min3(tl.a, ml.a, bl.a);
-    if (minG < mc.a && minG < maxG) {
-      res = pushGrad(res, tl, ml, bl, s);
-    }
-  }
-
-  // Diagonal 2 (TL vs BR)
-  maxG = max3(mc.a, tc.a, ml.a);
-  minG = min3(bc.a, br.a, mr.a);
-  if (minG < maxG) {
-    res = pushGrad(res, bc, br, mr, s);
-  } else {
-    maxG = max3(mc.a, bc.a, mr.a);
-    minG = min3(tl.a, tc.a, ml.a);
-    if (minG < maxG) {
-      res = pushGrad(res, tl, tc, ml, s);
-    }
-  }
-
-  // Clamp Highlights (prevents bright ringing halos around reconstructed dark lines)
-  vec3 maxLocal = max(mc.rgb, max(max(tc.rgb, bc.rgb), max(ml.rgb, mr.rgb)));
-  vec3 minLocal = min(mc.rgb, min(min(tc.rgb, bc.rgb), min(ml.rgb, mr.rgb)));
-  res.rgb = clamp(res.rgb, minLocal, maxLocal);
-
-  float newLuma = dot(res.rgb, vec3(0.2126, 0.7152, 0.0722));
-  fragColor = vec4(res.rgb, newLuma);
-}
-`;
-
-  // Final Output Pass (also serves as single-pass shader for lightweight mode):
-  // Bicubic (when single-pass) + True Luma AMD FidelityFX CAS + Anti-Ringing + Deep Black + Vibrance + Split-Screen
+  // Final Output Pass (also serves as single-pass shader for lightweight Eco mode):
+  // Bicubic (when single-pass) + True Luma AMD FidelityFX CAS + Line Enhancement + Anti-Ringing + Deep Black + Color Profiles + Split-Screen
   const LUMA_FUSED_FRAG_SHADER = `#version 300 es
 precision highp float;
 
@@ -488,9 +166,9 @@ void main() {
   if (uIsCnnOutput > 0.5) {
     vec3 cnn = clamp(texture(uTex, vUv).rgb, 0.0, 1.0);
 
-    // Anime4K Clamp Highlights (prevents bright halo overshoot around dark reconstructed lines)
+    // Anime4K Clamp Highlights using true source texel size (uOrigTexelSize)
     if (uDeringStrength > 0.05) {
-      vec2 otx = tx * 2.0;
+      vec2 otx = uOrigTexelSize;
       float oMax = getLuma(texture(uOrigTex, vOrigUv).rgb);
       oMax = max(oMax, getLuma(texture(uOrigTex, vOrigUv + vec2( otx.x, 0.0)).rgb));
       oMax = max(oMax, getLuma(texture(uOrigTex, vOrigUv + vec2(-otx.x, 0.0)).rgb));
@@ -501,20 +179,38 @@ void main() {
       cnn = clamp(cnn - vec3(curL - clampedL), 0.0, 1.0);
     }
 
-    // Optional clean CAS micro-detail polish on top of CNN/GAN
-    if (uCasStrength > 0.04) {
+    // Shared 4-neighbor luma fetch for CAS and CNN dark-line enhancement
+    if (uCasStrength > 0.04 || uLineEnhance > 0.01) {
       float lC = getLuma(cnn);
       float lN = getLuma(texture(uTex, vUv + vec2(0.0, -tx.y)).rgb);
       float lS = getLuma(texture(uTex, vUv + vec2(0.0,  tx.y)).rgb);
       float lE = getLuma(texture(uTex, vUv + vec2( tx.x, 0.0)).rgb);
       float lW = getLuma(texture(uTex, vUv + vec2(-tx.x, 0.0)).rgb);
-      float minL = min(min(min(lN, lS), min(lE, lW)), lC);
-      float maxL = max(max(max(lN, lS), max(lE, lW)), lC);
-      float amp = sqrt(clamp(min(minL, 1.0 - maxL) / max(maxL, 0.001), 0.0, 1.0));
-      float w = amp * (-1.0 / mix(9.0, 4.8, uCasStrength));
-      float casL = (lC + w * (lN + lS + lE + lW)) / (1.0 + 4.0 * w);
-      casL = clamp(casL, minL - 0.015, maxL + 0.015);
-      cnn = clamp(cnn + vec3((casL - lC) * 0.72), 0.0, 1.0);
+
+      float deltaL = 0.0;
+
+      if (uCasStrength > 0.04) {
+        float minL = min(min(min(lN, lS), min(lE, lW)), lC);
+        float maxL = max(max(max(lN, lS), max(lE, lW)), lC);
+        float amp = sqrt(clamp(min(minL, 1.0 - maxL) / max(maxL, 0.001), 0.0, 1.0));
+        float w = amp * (-1.0 / mix(9.0, 4.8, uCasStrength));
+        float casL = (lC + w * (lN + lS + lE + lW)) / (1.0 + 4.0 * w);
+        casL = clamp(casL, minL - 0.015, maxL + 0.015);
+        deltaL += (casL - lC) * 0.72;
+      }
+
+      // Dark anime ink-line refinement controlled by the Line Refinement (CNN) slider
+      if (uLineEnhance > 0.01) {
+        float crossMean = (lN + lS + lE + lW) * 0.25;
+        float gx = lE - lW;
+        float gy = lS - lN;
+        float edgeMag = length(vec2(gx, gy));
+        float isDarkStroke = clamp((crossMean - lC) * 6.0, 0.0, 1.0);
+        float lineFactor = smoothstep(0.03, 0.24, edgeMag + max(0.0, crossMean - lC)) * isDarkStroke;
+        deltaL -= lineFactor * uLineEnhance * 0.24;
+      }
+
+      cnn = clamp(cnn + vec3(deltaL), 0.0, 1.0);
     }
 
     if (uBlackLevelFix > 0.5) {
@@ -596,7 +292,7 @@ void main() {
   float haloMargin = mix(0.055, 0.004, uDeringStrength);
   float targetLuma = clamp(sharpLuma, minRing - haloMargin, maxRing + haloMargin);
 
-  // Additional dark-line crisp pass for 1-pass mode (or subtle finish on Anime4K)
+  // Additional dark-line crisp pass for 1-pass mode
   if (uLineEnhance > 0.01) {
     float gx = (lNE + 2.0 * lE + lSE) - (lNW + 2.0 * lW + lSW);
     float gy = (lSW + 2.0 * lS + lSE) - (lNW + 2.0 * lN + lNE);
@@ -713,10 +409,6 @@ void main() {
 
   const api = {
     QUAD_VERTEX_SHADER,
-    ANIME4K_PREPARE_FRAG_SHADER,
-    ANIME4K_PUSH_COLOR_FRAG_SHADER,
-    ANIME4K_GRADIENT_FRAG_SHADER,
-    ANIME4K_PUSH_GRAD_FRAG_SHADER,
     LUMA_FUSED_FRAG_SHADER,
     INTERPOLATION_FRAG_SHADER
   };
@@ -725,5 +417,6 @@ void main() {
     module.exports = api;
   } else {
     root.LumaScaleShaders = api;
+    root.AniPureShaders = api;
   }
 })(typeof globalThis !== 'undefined' ? globalThis : window);

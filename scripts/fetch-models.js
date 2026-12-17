@@ -36,7 +36,8 @@ function fetchText(url) {
 }
 
 async function main() {
-  const bundle = {};
+  const modelsDir = path.resolve(__dirname, '..', 'src', 'shaders', 'models');
+  fs.mkdirSync(modelsDir, { recursive: true });
   let totalBytes = 0;
 
   for (const [key, rel] of Object.entries(MODELS)) {
@@ -46,31 +47,13 @@ async function main() {
       .filter((line) => !line.startsWith('// ') && line.trim() !== '//')
       .join('\n')
       .trim();
-    bundle[key] = cleaned;
+    const outPath = path.join(modelsDir, `${key}.glsl`);
+    fs.writeFileSync(outPath, cleaned, 'utf8');
     totalBytes += cleaned.length;
-    console.log(`Fetched ${key}: ${cleaned.length} bytes`);
+    console.log(`Fetched ${key}.glsl: ${cleaned.length} bytes`);
   }
 
-  const outPath = path.resolve(__dirname, '..', 'src', 'shaders', 'anime4k-models.js');
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-
-  const outJs = [
-    '// Official Anime4K v4.0 Trained CNN & GAN Shaders (MIT License, Copyright (c) 2019-2021 bloc97)',
-    '// Full license notice: THIRD_PARTY_NOTICES.md',
-    '(function (root) {',
-    '  "use strict";',
-    '  const MODELS = ' + JSON.stringify(bundle) + ';',
-    '  if (typeof module !== "undefined" && module.exports) {',
-    '    module.exports = MODELS;',
-    '  } else {',
-    '    root.LumaScaleAnime4KModels = MODELS;',
-    '  }',
-    '})(typeof globalThis !== "undefined" ? globalThis : window);',
-    ''
-  ].join('\n');
-
-  fs.writeFileSync(outPath, outJs, 'utf8');
-  console.log(`Successfully wrote ${outPath} (${Math.round(totalBytes / 1024)} KB of CNN+GAN weights)`);
+  console.log(`Successfully wrote ${Object.keys(MODELS).length} model files to ${modelsDir} (${Math.round(totalBytes / 1024)} KB total)`);
 }
 
 main().catch((err) => {

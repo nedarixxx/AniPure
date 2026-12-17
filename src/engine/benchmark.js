@@ -99,6 +99,16 @@
     report(0, 5, labelFor('benchStep0',
       'Инициализация WebGL2 и нейросетевого движка Anime4K v4...',
       'Initializing WebGL2 and Anime4K v4 neural engine...'));
+    if (root.AniPureModelLoader && typeof root.AniPureModelLoader.preloadModels === 'function') {
+      await root.AniPureModelLoader.preloadModels([
+        'Restore_CNN_Soft_S',
+        'Upscale_CNN_x2_S',
+        'Restore_CNN_Soft_L',
+        'Upscale_CNN_x2_L',
+        'Restore_CNN_Soft_VL',
+        'Upscale_GAN_x2_M'
+      ]);
+    }
     await sleep(60);
 
     const canvas = document.createElement('canvas');
@@ -227,6 +237,10 @@
           return;
         }
         const res = cnnRunner.runChain(texCurr, srcW, srcH, true, models, maxTexSize);
+        if (!res) {
+          drawFused(texCurr, 1.0, false, srcW, srcH, outW, outH);
+          return;
+        }
         drawFused(res.tex, 0.0, true, res.width, res.height, outW, outH);
         res.release();
       };

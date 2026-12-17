@@ -13,6 +13,7 @@ const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.glsl': 'text/plain; charset=utf-8',
   '.png': 'image/png',
   '.json': 'application/json'
 };
@@ -206,7 +207,7 @@ async function run() {
     if (popupCheck.amoledBg !== 'rgb(0, 0, 0)') throw new Error('AMOLED background is not true black: ' + popupCheck.amoledBg);
     if (lightBg !== 'rgb(255, 255, 255)') throw new Error('Light background is not white: ' + lightBg);
     if (popupCheck.overflowX || popupCheck.anyClipped) throw new Error('Popup UI overflow/clipping detected');
-    if (popupCheck.brandVersionText !== '0.4.0' || popupCheck.brandVersionHref !== 'https://github.com/nedarixxx/AniPure') {
+    if (popupCheck.brandVersionText !== '0.5.0' || popupCheck.brandVersionHref !== 'https://github.com/nedarixxx/AniPure') {
       throw new Error('Brand version link check failed: ' + JSON.stringify(popupCheck));
     }
     if (!popupCheck.customBadgeVisible) {
