@@ -109,6 +109,7 @@ void main() {
       this.pool = new Map();       // "WxH" -> array of free { tex, fbo, w, h }
       this.allSlots = [];
       this.inputCopyProg = null;
+      this.inputCopyUniforms = { uSrc: null, uFlipY: null };
 
       if (this.supported) {
         this._initBase();
@@ -121,10 +122,12 @@ void main() {
       gl.shaderSource(this.vertShader, CNN_VERT_SHADER);
       gl.compileShader(this.vertShader);
       if (!gl.getShaderParameter(this.vertShader, gl.COMPILE_STATUS)) {
-        throw new Error('CNN vertex shader error: ' + gl.getShaderInfoLog(this.vertShader));
+        const log = gl.getShaderInfoLog(this.vertShader);
+        gl.deleteShader(this.vertShader);
+        this.vertShader = null;
+        throw new Error('CNN vertex shader error: ' + log);
       }
 
-      // Simple copy shader to orient flipped video input cleanly into an RGBA16F MAIN tensor
       const copyFrag = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -132,6 +135,10 @@ uniform sampler2D uSrc;
 out vec4 lsOutColor;
 void main() { lsOutColor = texture(uSrc, vUv); }`;
       this.inputCopyProg = this._linkProgram(copyFrag);
+      this.inputCopyUniforms = {
+        uSrc: gl.getUniformLocation(this.inputCopyProg, 'uSrc'),
+        uFlipY: gl.getUniformLocation(this.inputCopyProg, 'uFlipY')
+      };
     }
 
     _linkProgram(fragSrc) {
@@ -162,9 +169,9 @@ void main() { lsOutColor = texture(uSrc, vUv); }`;
       if (this.modelCache.has(modelKey)) {
         return this.modelCache.get(modelKey);
       }
-      const registry = root.LumaScaleAnime4KModels;
+      const registry = root.AniPureAnime4KModels || root.LumaScaleAnime4KModels;
       if (!registry || !registry[modelKey]) {
-        throw new Error('Unknown Anime4K CNN model: ' + modelKey);
+        return null;
       }
       const parsed = parseMpvPasses(registry[modelKey]);
       const gl = this.gl;
@@ -248,10 +255,18 @@ void main() { lsOutColor = texture(uSrc, vUv); }`;
     }
 
     // Runs a chain of Anime4K v4 CNN models (e.g. ['Restore_CNN_Soft_L', 'Upscale_CNN_x2_L'])
-    // Returns { tex, width, height, release() }
+    // Returns { tex, width, height, release() } or null if lazy models are still loading
     runChain(inputTex, srcW, srcH, inputIsFlipped, modelKeys, maxTexSize) {
       if (!this.supported || !Array.isArray(modelKeys) || modelKeys.length === 0) {
         return null;
+      }
+
+      // Ensure every model in chain is already fetched & compilable before acquiring GPU slots
+      const compiledChain = [];
+      for (const modelKey of modelKeys) {
+        const passes = this._getCompiledModel(modelKey);
+        if (!passes) return null;
+        compiledChain.push(passes);
       }
 
       const gl = this.gl;
@@ -265,12 +280,11 @@ void main() { lsOutColor = texture(uSrc, vUv); }`;
       gl.useProgram(this.inputCopyProg);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, inputTex);
-      gl.uniform1i(gl.getUniformLocation(this.inputCopyProg, 'uSrc'), 0);
-      gl.uniform1f(gl.getUniformLocation(this.inputCopyProg, 'uFlipY'), inputIsFlipped ? 1.0 : 0.0);
+      gl.uniform1i(this.inputCopyUniforms.uSrc, 0);
+      gl.uniform1f(this.inputCopyUniforms.uFlipY, inputIsFlipped ? 1.0 : 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-      for (const modelKey of modelKeys) {
-        const passes = this._getCompiledModel(modelKey);
+      for (const passes of compiledChain) {
         const tensors = { MAIN: mainSlot };
 
         for (let i = 0; i < passes.length; i++) {
@@ -286,9 +300,14 @@ void main() { lsOutColor = texture(uSrc, vUv); }`;
           gl.useProgram(p.prog);
           gl.uniform1f(p.uniforms.uFlipY, 0.0);
 
+          let missingTensor = false;
           for (let unit = 0; unit < p.uniforms.binds.length; unit++) {
             const bInfo = p.uniforms.binds[unit];
             const tSlot = tensors[bInfo.name];
+            if (!tSlot) {
+              missingTensor = true;
+              break;
+            }
             gl.activeTexture(gl.TEXTURE0 + unit);
             gl.bindTexture(gl.TEXTURE_2D, tSlot.tex);
             gl.uniform1i(bInfo.tex, unit);
@@ -296,16 +315,23 @@ void main() { lsOutColor = texture(uSrc, vUv); }`;
             if (bInfo.pt) gl.uniform2f(bInfo.pt, 1.0 / tSlot.w, 1.0 / tSlot.h);
           }
 
+          if (missingTensor) {
+            this._releaseSlot(outSlot);
+            for (const slot of Object.values(tensors)) {
+              this._releaseSlot(slot);
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            return null;
+          }
+
           gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-          // If saving over MAIN (or existing tensor), release old slot safely AFTER draw!
           const prev = tensors[p.save];
           tensors[p.save] = outSlot;
           if (prev && prev !== outSlot) {
             this._releaseSlot(prev);
           }
 
-          // Immediately recycle dead intermediate tensors back into the pool!
           for (const deadName of p.releaseAfter) {
             if (deadName !== 'MAIN' && tensors[deadName]) {
               this._releaseSlot(tensors[deadName]);
@@ -315,7 +341,6 @@ void main() { lsOutColor = texture(uSrc, vUv); }`;
         }
 
         mainSlot = tensors.MAIN;
-        // Safety sweep any leftover non-MAIN slots
         for (const [k, slot] of Object.entries(tensors)) {
           if (k !== 'MAIN') this._releaseSlot(slot);
         }
@@ -352,5 +377,6 @@ void main() { lsOutColor = texture(uSrc, vUv); }`;
     module.exports = api;
   } else {
     root.LumaScaleCNNRunner = api;
+    root.AniPureCNNRunner = api;
   }
 })(typeof globalThis !== 'undefined' ? globalThis : window);

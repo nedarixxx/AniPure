@@ -140,14 +140,20 @@
       isLiveByUrl: (urlStr) => {
         try {
           const u = new URL(urlStr);
+          const host = u.hostname.toLowerCase();
           const p = u.pathname.toLowerCase();
-          if (p.includes('/videos/') || p.includes('/clip/') || p.includes('/clips/')) return false;
-          if (u.hostname === 'player.twitch.tv') {
-            return Boolean(u.searchParams.get('channel')) && !u.searchParams.get('video');
+          if (host === 'clips.twitch.tv' || p.includes('/videos/') || p.includes('/clip/') || p.includes('/clips/') || p === '/embed') {
+            return false;
           }
-          // Channel page like /shroud or /channelname
+          if (host === 'player.twitch.tv') {
+            return Boolean(u.searchParams.get('channel')) && !u.searchParams.get('video') && !u.searchParams.get('clip');
+          }
+          // Single-segment live channel fallback applies strictly to main Twitch channel hosts
+          if (host !== 'twitch.tv' && host !== 'www.twitch.tv' && host !== 'm.twitch.tv') {
+            return false;
+          }
           const segs = p.split('/').filter(Boolean);
-          return segs.length === 1 && !['directory', 'downloads', 'jobs', 'turbo', 'settings', 'subscriptions', 'inventory', 'wallet'].includes(segs[0]);
+          return segs.length === 1 && !['directory', 'downloads', 'jobs', 'turbo', 'settings', 'subscriptions', 'inventory', 'wallet', 'embed'].includes(segs[0]);
         } catch (_) {
           return false;
         }
@@ -236,9 +242,10 @@
     for (const sel of selectors) {
       try {
         if (rootEl.matches && rootEl.matches(sel)) return true;
-        if (rootEl.querySelector) {
-          const el = rootEl.querySelector(sel);
-          if (el) {
+        if (rootEl.querySelectorAll) {
+          const matches = rootEl.querySelectorAll(sel);
+          for (let i = 0; i < matches.length; i++) {
+            const el = matches[i];
             if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
               const st = window.getComputedStyle(el);
               const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };

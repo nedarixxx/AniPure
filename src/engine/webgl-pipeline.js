@@ -5,7 +5,7 @@
     constructor(videoEl, canvasEl, settings, callbacks) {
       this.video = videoEl;
       this.canvas = canvasEl;
-      this.settings = root.LumaScaleConfig.mergeSettings(settings);
+      this.settings = (root.AniPureConfig || root.LumaScaleConfig).mergeSettings(settings);
       this.callbacks = callbacks || {};
 
       this.gl = null;
@@ -16,6 +16,9 @@
       this.textures = {};
       this.fbos = {};
       this.cnnRunner = null;
+      this.timerExt = null;
+      this.pendingTimerQueries = [];
+      this.listenersBound = false;
 
       this.srcW = 0;
       this.srcH = 0;
@@ -28,6 +31,7 @@
       this.contextLost = false;
       this.corsBlocked = false;
       this.drmProtected = Boolean(videoEl && videoEl.mediaKeys);
+      this._loadingModels = false;
 
       // Frame tracking & optical flow timing
       this.hasPrevFrame = false;
@@ -40,6 +44,7 @@
 
       // Telemetry
       this.avgRenderMs = 0;
+      this.gpuTimerActive = false;
       this.renderedFramesInSec = 0;
       this.fpsWindowStart = performance.now();
       this.currentOutputFps = 0;
@@ -72,7 +77,7 @@
       };
       this._boundVideoPlay = () => {
         if (this.running && !this.destroyed && !this.contextLost && this.rafId === null) {
-          const eff = root.LumaScaleConfig.resolveEffectiveParams(this.settings);
+          const eff = (root.AniPureConfig || root.LumaScaleConfig).resolveEffectiveParams(this.settings);
           const useRvfc = typeof this.video.requestVideoFrameCallback === 'function';
           if (eff.targetFps > 0 || !useRvfc) {
             this._startRafLoop(eff, useRvfc);
@@ -93,14 +98,42 @@
         }
       };
 
+      // Initialize WebGL2 FIRST; only attach listeners if initialization succeeds (avoids listener leaks on throw)
+      this._initGL();
+
       this.canvas.addEventListener('webglcontextlost', this._boundContextLost, false);
       this.canvas.addEventListener('webglcontextrestored', this._boundContextRestored, false);
       this.video.addEventListener('play', this._boundVideoPlay);
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', this._boundVisChange);
       }
+      this.listenersBound = true;
+    }
 
-      this._initGL();
+    _releaseGlResources() {
+      if (this.cnnRunner) {
+        try { this.cnnRunner.destroy(); } catch (_) {}
+        this.cnnRunner = null;
+      }
+      if (this.gl) {
+        const gl = this.gl;
+        for (const q of this.pendingTimerQueries) {
+          try { gl.deleteQuery(q); } catch (_) {}
+        }
+        this.pendingTimerQueries = [];
+        Object.values(this.textures).forEach(t => { if (t) gl.deleteTexture(t); });
+        Object.values(this.fbos).forEach(f => { if (f) gl.deleteFramebuffer(f); });
+        Object.values(this.programs).forEach(p => { if (p) gl.deleteProgram(p); });
+        if (this.quadBuffer) gl.deleteBuffer(this.quadBuffer);
+        if (this.vao) gl.deleteVertexArray(this.vao);
+      }
+      this.textures = {};
+      this.fbos = {};
+      this.programs = {};
+      this.quadBuffer = null;
+      this.vao = null;
+      this.timerExt = null;
+      this.gl = null;
     }
 
     _initGL() {
@@ -120,52 +153,61 @@
       }
 
       this.gl = gl;
-      this.maxTexSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
+      try {
+        this.maxTexSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
 
-      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-      if (dbg) {
-        this.gpuRenderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || 'WebGL2 GPU';
-      }
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        if (dbg) {
+          this.gpuRenderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || 'WebGL2 GPU';
+        }
 
-      const sh = root.LumaScaleShaders;
-      this.programs.fused = this._createProgram(sh.QUAD_VERTEX_SHADER, sh.LUMA_FUSED_FRAG_SHADER);
-      this.programs.interp = this._createProgram(sh.QUAD_VERTEX_SHADER, sh.INTERPOLATION_FRAG_SHADER);
+        // Non-blocking GPU frame timer extension when available
+        this.timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2') || null;
+        this.pendingTimerQueries = [];
 
-      // Cache uniform locations once to avoid ~20 driver lookups per frame
-      this.uniforms.interp = this._cacheUniforms(this.programs.interp, [
-        'uPrevTex', 'uCurrTex', 'uFlipY', 'uOrigFlipY',
-        'uTexelSize', 'uAlpha', 'uMotionStrength', 'uSceneCutThreshold'
-      ]);
-      this.uniforms.fused = this._cacheUniforms(this.programs.fused, [
-        'uTex', 'uOrigTex', 'uFlipY', 'uOrigFlipY',
-        'uIsPreUpscaled', 'uIsCnnOutput', 'uTexelSize', 'uOrigTexelSize',
-        'uCasStrength', 'uLineEnhance', 'uDebandStrength', 'uDeringStrength',
-        'uBlackLevelFix', 'uVibrance', 'uColorProfile', 'uAntiFlash',
-        'uVignette', 'uSplitScreen', 'uSplitPos'
-      ]);
+        const sh = root.AniPureShaders || root.LumaScaleShaders;
+        this.programs.fused = this._createProgram(sh.QUAD_VERTEX_SHADER, sh.LUMA_FUSED_FRAG_SHADER);
+        this.programs.interp = this._createProgram(sh.QUAD_VERTEX_SHADER, sh.INTERPOLATION_FRAG_SHADER);
 
-      const vao = gl.createVertexArray();
-      gl.bindVertexArray(vao);
-      const buf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-        -1, -1,  1, -1, -1,  1,
-        -1,  1,  1, -1,  1,  1
-      ]), gl.STATIC_DRAW);
+        this.uniforms.interp = this._cacheUniforms(this.programs.interp, [
+          'uPrevTex', 'uCurrTex', 'uFlipY', 'uOrigFlipY',
+          'uTexelSize', 'uAlpha', 'uMotionStrength', 'uSceneCutThreshold'
+        ]);
+        this.uniforms.fused = this._cacheUniforms(this.programs.fused, [
+          'uTex', 'uOrigTex', 'uFlipY', 'uOrigFlipY',
+          'uIsPreUpscaled', 'uIsCnnOutput', 'uTexelSize', 'uOrigTexelSize',
+          'uCasStrength', 'uLineEnhance', 'uDebandStrength', 'uDeringStrength',
+          'uBlackLevelFix', 'uVibrance', 'uColorProfile', 'uAntiFlash',
+          'uVignette', 'uSplitScreen', 'uSplitPos'
+        ]);
 
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-      gl.bindVertexArray(null);
-      this.vao = vao;
-      this.quadBuffer = buf;
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+          -1, -1,  1, -1, -1,  1,
+          -1,  1,  1, -1,  1,  1
+        ]), gl.STATIC_DRAW);
 
-      this.textures.curr = this._createTexture();
-      this.textures.prev = this._createTexture();
-      this.textures.interp = this._createTexture();
-      this.fbos.interp = gl.createFramebuffer();
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+        this.vao = vao;
+        this.quadBuffer = buf;
 
-      if (root.LumaScaleCNNRunner && root.LumaScaleAnime4KModels) {
-        this.cnnRunner = new root.LumaScaleCNNRunner.Anime4KCNNRunner(gl, this.vao);
+        this.textures.curr = this._createTexture();
+        this.textures.prev = this._createTexture();
+        this.textures.interp = this._createTexture();
+        this.fbos.interp = gl.createFramebuffer();
+
+        const runnerApi = root.AniPureCNNRunner || root.LumaScaleCNNRunner;
+        if (runnerApi) {
+          this.cnnRunner = new runnerApi.Anime4KCNNRunner(gl, this.vao);
+        }
+      } catch (err) {
+        this._releaseGlResources();
+        throw err;
       }
     }
 
@@ -220,6 +262,27 @@
       return tex;
     }
 
+    _ensureModelsLoaded(eff) {
+      if (!eff || !eff.useCnn || !eff.cnnModels || eff.cnnModels.length === 0) return true;
+      const loader = root.AniPureModelLoader;
+      if (!loader) return true;
+      if (loader.hasAllModels(eff.cnnModels)) return true;
+      if (!this._loadingModels) {
+        this._loadingModels = true;
+        loader.preloadModels(eff.cnnModels)
+          .then(() => {
+            this._loadingModels = false;
+            if (this.running && !this.destroyed && !this.contextLost && this.hasPrevFrame) {
+              this.renderFrame(1.0, false);
+            }
+          })
+          .catch(() => {
+            this._loadingModels = false;
+          });
+      }
+      return false;
+    }
+
     _ensureDimensions() {
       const sw = this.video.videoWidth;
       const sh = this.video.videoHeight;
@@ -230,7 +293,7 @@
       const dispW = Math.round(rect.width * dpr);
       const dispH = Math.round(rect.height * dpr);
 
-      const dims = root.LumaScaleConfig.computeTargetDimensions(
+      const dims = (root.AniPureConfig || root.LumaScaleConfig).computeTargetDimensions(
         sw, sh, this.settings.resolution, dispW, dispH, this.maxTexSize
       );
 
@@ -261,6 +324,28 @@
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
 
+    _pollGpuTimerQueries() {
+      if (!this.gl || !this.timerExt || this.pendingTimerQueries.length === 0) return;
+      const gl = this.gl;
+      const ext = this.timerExt;
+      const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
+      while (this.pendingTimerQueries.length > 0) {
+        const q = this.pendingTimerQueries[0];
+        const available = gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE);
+        if (!available) break;
+        this.pendingTimerQueries.shift();
+        if (!disjoint) {
+          const ns = gl.getQueryParameter(q, gl.QUERY_RESULT);
+          const ms = ns / 1e6;
+          if (Number.isFinite(ms) && ms > 0 && ms < 1000) {
+            this.gpuTimerActive = true;
+            this.avgRenderMs = this.avgRenderMs === 0 ? ms : this.avgRenderMs * 0.8 + ms * 0.2;
+          }
+        }
+        gl.deleteQuery(q);
+      }
+    }
+
     resetFrame() {
       this.hasPrevFrame = false;
       this.lastVideoTime = -1;
@@ -285,7 +370,6 @@
       if (!this.gl || this.destroyed || this.contextLost || !this.hasPrevFrame || this.corsBlocked || this.drmProtected) {
         return Promise.reject(new Error('Видеопоток недоступен'));
       }
-      // Render synchronously right before toBlob() so preserveDrawingBuffer can stay false
       this.renderFrame(1.0, false);
       return new Promise((resolve, reject) => {
         this.canvas.toBlob((blob) => {
@@ -297,8 +381,11 @@
 
     updateSettings(newSettings) {
       const prevInterp = this.settings.interpolation;
-      this.settings = root.LumaScaleConfig.mergeSettings(newSettings);
+      this.settings = (root.AniPureConfig || root.LumaScaleConfig).mergeSettings(newSettings);
       this.overBudgetStreak = 0;
+
+      const eff = (root.AniPureConfig || root.LumaScaleConfig).resolveEffectiveParams(this.settings);
+      this._ensureModelsLoaded(eff);
 
       if (this.running && !this.contextLost) {
         const nextInterp = this.settings.interpolation;
@@ -313,6 +400,8 @@
     start() {
       if (this.running || this.destroyed || this.contextLost) return;
       this.running = true;
+      const eff = (root.AniPureConfig || root.LumaScaleConfig).resolveEffectiveParams(this.settings);
+      this._ensureModelsLoaded(eff);
       this._startLoops();
     }
 
@@ -336,11 +425,11 @@
 
     _startRafLoop(eff, useRvfc) {
       if (this.rafId !== null) return;
+      const cfg = root.AniPureConfig || root.LumaScaleConfig;
       const onRaf = (now) => {
         this.rafId = null;
         if (!this.running || this.destroyed || this.contextLost) return;
         if (typeof document !== 'undefined' && document.hidden) return;
-        // Stop spinning 60Hz rAF while video is paused (resumes on 'play' event)
         if (this.video.paused) return;
 
         if (!useRvfc) {
@@ -357,7 +446,7 @@
           const minFrameDelta = 1000 / eff.targetFps;
           if (now - this.lastDrawTimestamp >= minFrameDelta * 0.88) {
             const elapsed = now - this.lastFrameTimestamp;
-            const alpha = root.LumaScaleConfig.clamp(elapsed / Math.max(16, this.estimatedVideoIntervalMs), 0.0, 1.0);
+            const alpha = cfg.clamp(elapsed / Math.max(16, this.estimatedVideoIntervalMs), 0.0, 1.0);
             this.renderFrame(alpha, true);
             this.lastDrawTimestamp = now;
           }
@@ -369,7 +458,7 @@
     }
 
     _startLoops() {
-      const eff = root.LumaScaleConfig.resolveEffectiveParams(this.settings);
+      const eff = (root.AniPureConfig || root.LumaScaleConfig).resolveEffectiveParams(this.settings);
       const useRvfc = typeof this.video.requestVideoFrameCallback === 'function';
 
       if (useRvfc) {
@@ -451,10 +540,21 @@
       if (!this.gl || this.destroyed || this.contextLost || !this.hasPrevFrame || this.corsBlocked || this.drmProtected) return;
       if (!this._ensureDimensions()) return;
 
+      this._pollGpuTimerQueries();
+
       const t0 = performance.now();
       const gl = this.gl;
-      const eff = root.LumaScaleConfig.resolveEffectiveParams(this.settings);
+      const cfg = root.AniPureConfig || root.LumaScaleConfig;
+      const eff = cfg.resolveEffectiveParams(this.settings);
       const srcTexel = [1.0 / this.srcW, 1.0 / this.srcH];
+
+      let timerQuery = null;
+      if (this.timerExt && this.pendingTimerQueries.length < 4) {
+        timerQuery = gl.createQuery();
+        if (timerQuery) {
+          gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT, timerQuery);
+        }
+      }
 
       gl.bindVertexArray(this.vao);
 
@@ -492,7 +592,7 @@
       const origForSplitTex = workingTex;
       const origIsFlipped = workingIsFlipped;
 
-      // Step 1: Real Trained Anime4K v4 CNN Neural Super-Resolution (RGBA16F)
+      // Step 1: Real Trained Anime4K v4 CNN Neural Super-Resolution (RGBA16F, lazy-loaded)
       let cnnResult = null;
       let finalTex = workingTex;
       let finalFlipY = workingIsFlipped ? 1.0 : 0.0;
@@ -501,24 +601,26 @@
       let isCnn = false;
 
       if (eff.useCnn && this.cnnRunner && this.cnnRunner.supported) {
-        cnnResult = this.cnnRunner.runChain(
-          workingTex,
-          this.srcW,
-          this.srcH,
-          workingIsFlipped,
-          eff.cnnModels,
-          this.maxTexSize
-        );
-        if (cnnResult) {
-          finalTex = cnnResult.tex;
-          finalFlipY = 0.0;
-          finalTexelW = 1.0 / cnnResult.width;
-          finalTexelH = 1.0 / cnnResult.height;
-          isCnn = true;
+        if (this._ensureModelsLoaded(eff)) {
+          cnnResult = this.cnnRunner.runChain(
+            workingTex,
+            this.srcW,
+            this.srcH,
+            workingIsFlipped,
+            eff.cnnModels,
+            this.maxTexSize
+          );
+          if (cnnResult) {
+            finalTex = cnnResult.tex;
+            finalFlipY = 0.0;
+            finalTexelW = 1.0 / cnnResult.width;
+            finalTexelH = 1.0 / cnnResult.height;
+            isCnn = true;
+          }
         }
       }
 
-      // Step 2: Final Output Pass (Clamp Highlights + optional CAS/Black/Vibrance + Split-Screen)
+      // Step 2: Final Output Pass (Clamp Highlights + CAS/Line/Black/Vibrance + Split-Screen)
       const fProg = this.programs.fused;
       const uF = this.uniforms.fused;
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -555,11 +657,18 @@
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.bindVertexArray(null);
 
+      if (timerQuery && this.timerExt) {
+        gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
+        this.pendingTimerQueries.push(timerQuery);
+      }
+
       if (cnnResult) cnnResult.release();
 
-      // Telemetry
-      const dt = performance.now() - t0;
-      this.avgRenderMs = this.avgRenderMs === 0 ? dt : this.avgRenderMs * 0.85 + dt * 0.15;
+      // Fallback CPU submission timing only when hardware GPU timer query is unavailable
+      if (!this.gpuTimerActive) {
+        const dt = performance.now() - t0;
+        this.avgRenderMs = this.avgRenderMs === 0 ? dt : this.avgRenderMs * 0.85 + dt * 0.15;
+      }
 
       const now = performance.now();
       this.renderedFramesInSec++;
@@ -573,10 +682,12 @@
         }
 
         if (this.settings.autoThrottle && !this.video.paused) {
-          const check = root.LumaScaleConfig.evaluateAutoThrottle(
+          const check = cfg.evaluateAutoThrottle(
             this.avgRenderMs,
             this.settings.tier,
-            eff.targetFps
+            eff.targetFps,
+            this.currentOutputFps,
+            this.sourceVideoFps
           );
           if (check.shouldDowngrade) {
             this.overBudgetStreak++;
@@ -598,6 +709,7 @@
         outWidth: this.outW,
         outHeight: this.outH,
         renderMs: Number(this.avgRenderMs.toFixed(2)),
+        gpuTimerActive: this.gpuTimerActive,
         outputFps: this.currentOutputFps,
         sourceFps: this.sourceVideoFps,
         paused: Boolean(this.video && this.video.paused),
@@ -614,25 +726,16 @@
     destroy() {
       this.stop();
       this.destroyed = true;
-      this.canvas.removeEventListener('webglcontextlost', this._boundContextLost, false);
-      this.canvas.removeEventListener('webglcontextrestored', this._boundContextRestored, false);
-      this.video.removeEventListener('play', this._boundVideoPlay);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', this._boundVisChange);
+      if (this.listenersBound) {
+        this.canvas.removeEventListener('webglcontextlost', this._boundContextLost, false);
+        this.canvas.removeEventListener('webglcontextrestored', this._boundContextRestored, false);
+        this.video.removeEventListener('play', this._boundVideoPlay);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', this._boundVisChange);
+        }
+        this.listenersBound = false;
       }
-      if (this.cnnRunner) {
-        this.cnnRunner.destroy();
-        this.cnnRunner = null;
-      }
-      if (this.gl) {
-        const gl = this.gl;
-        Object.values(this.textures).forEach(t => gl.deleteTexture(t));
-        Object.values(this.fbos).forEach(f => gl.deleteFramebuffer(f));
-        Object.values(this.programs).forEach(p => gl.deleteProgram(p));
-        if (this.quadBuffer) gl.deleteBuffer(this.quadBuffer);
-        if (this.vao) gl.deleteVertexArray(this.vao);
-      }
-      this.gl = null;
+      this._releaseGlResources();
     }
   }
 

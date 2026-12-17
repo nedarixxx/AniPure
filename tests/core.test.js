@@ -11,7 +11,7 @@ const Shaders = require('../src/shared/shaders.js');
 const Models = require('../src/shaders/anime4k-models.js');
 const CnnRunner = require('../src/engine/cnn-runner.js');
 
-test('AniPure v0.4.0 Core & Anime4K CNN Unit Tests', async (t) => {
+test('AniPure v0.5.0 Core & Anime4K CNN Unit Tests', async (t) => {
   await t.test('TC-01: Manifest V3 structure, rules.json (CORS) and all files exist', () => {
     const rootDir = path.resolve(__dirname, '..');
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
@@ -246,6 +246,13 @@ test('AniPure v0.4.0 Core & Anime4K CNN Unit Tests', async (t) => {
     const tw = Players.detectPlayerAdapter('https://www.twitch.tv/shroud', null);
     assert.equal(Players.isAdapterLive(tw, 'https://www.twitch.tv/shroud', null, null), true);
     assert.equal(Players.isAdapterLive(tw, 'https://www.twitch.tv/videos/123456', null, null), false);
+    assert.equal(Players.isAdapterLive(tw, 'https://clips.twitch.tv/embed?clip=TestClip&parent=example.com', null, null), false);
+
+    // Query-preserving page whitelist & legacy compatibility
+    const ytPage = Config.extractWhitelistEntry('https://www.youtube.com/watch?v=abc123', 'page');
+    assert.equal(ytPage.value, 'https://www.youtube.com/watch?v=abc123');
+    assert.equal(Config.matchesWhitelist('https://www.youtube.com/watch?v=abc123', true, [ytPage]), true);
+    assert.equal(Config.matchesWhitelist('https://www.youtube.com/watch?v=other999', true, [ytPage]), false);
 
     // Iframe whitelist fallback: player is on kodik.cc, parent tab is animego.org
     const animegoDom = Config.extractWhitelistEntry('https://animego.org/anime/frieren-123', 'domain');
@@ -253,11 +260,18 @@ test('AniPure v0.4.0 Core & Anime4K CNN Unit Tests', async (t) => {
     assert.equal(Config.matchesWhitelist('https://kodik.cc/seria/123', true, [animegoDom], ['https://animego.org/anime/frieren-123']), true);
   });
 
-  await t.test('TC-13: Version 0.4.0 sync, TrustedHTML safety (no innerHTML in content.js), DNR rules & i18n parity', () => {
+  await t.test('TC-13: Version 0.5.0 sync, lazy GLSL bundle (<250 KB content_scripts), TrustedHTML safety, DNR & i18n parity', () => {
     const rootDir = path.resolve(__dirname, '..');
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
-    assert.equal(manifest.version, '0.4.0');
-    assert.equal(Config.APP_META.version, '0.4.0');
+    assert.equal(manifest.version, '0.5.0');
+    assert.equal(Config.APP_META.version, '0.5.0');
+
+    // Lazy GLSL models are served via web_accessible_resources, keeping content_scripts lightweight
+    assert.ok(Array.isArray(manifest.web_accessible_resources));
+    assert.ok(manifest.web_accessible_resources.some(r => r.resources.includes('src/shaders/models/*.glsl')));
+    const csFiles = [...manifest.content_scripts[0].js, ...manifest.content_scripts[0].css];
+    const totalBytes = csFiles.reduce((sum, f) => sum + fs.statSync(path.join(rootDir, f)).size, 0);
+    assert.ok(totalBytes < 250 * 1024, `content_scripts payload should be < 250 KB, got ${totalBytes} bytes`);
 
     const contentSrc = fs.readFileSync(path.join(rootDir, 'src/content/content.js'), 'utf8');
     assert.equal(/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(contentSrc), false, 'content.js must not use innerHTML (Trusted Types CSP on YouTube)');
@@ -271,5 +285,31 @@ test('AniPure v0.4.0 Core & Anime4K CNN Unit Tests', async (t) => {
     const ruKeys = Object.keys(I18n.TRANSLATIONS.ru).sort();
     const enKeys = Object.keys(I18n.TRANSLATIONS.en).sort();
     assert.deepEqual(ruKeys, enKeys);
+  });
+
+  await t.test('TC-14: CNN path uLineEnhance/uOrigTexelSize, dead shader cleanup, FPS autoThrottle & autoEnable', () => {
+    // CNN output branch must actually use uLineEnhance and uOrigTexelSize
+    const fused = Shaders.LUMA_FUSED_FRAG_SHADER;
+    const cnnStart = fused.indexOf('if (uIsCnnOutput > 0.5)');
+    const cnnEnd = fused.indexOf('vec3 cRaw = texture', cnnStart);
+    const cnnBranch = fused.slice(cnnStart, cnnEnd);
+    assert.ok(cnnBranch.includes('uLineEnhance'), 'CNN branch must apply uLineEnhance');
+    assert.ok(cnnBranch.includes('uOrigTexelSize'), 'CNN branch must use uOrigTexelSize');
+
+    // Legacy unused shaders removed
+    assert.equal(Shaders.ANIME4K_PREPARE_FRAG_SHADER, undefined);
+    assert.equal(Shaders.ANIME4K_PUSH_COLOR_FRAG_SHADER, undefined);
+
+    // FPS-based autoThrottle catches GPU overload even when async CPU renderMs is tiny (0.2ms)
+    const fpsDrop = Config.evaluateAutoThrottle(0.2, 'ultra', 0, 12, 24);
+    assert.equal(fpsDrop.shouldDowngrade, true);
+    assert.equal(fpsDrop.nextTier, 'quality');
+
+    const fpsHealthy = Config.evaluateAutoThrottle(0.2, 'ultra', 0, 23, 24);
+    assert.equal(fpsHealthy.shouldDowngrade, false);
+
+    // autoEnable setting defaults false and merges cleanly
+    assert.equal(Config.DEFAULT_SETTINGS.autoEnable, false);
+    assert.equal(Config.mergeSettings({ autoEnable: true }).autoEnable, true);
   });
 });

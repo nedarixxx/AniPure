@@ -1,15 +1,12 @@
 'use strict';
 
-// Persisted in chrome.storage.session so MV3 service worker sleep never loses active iframe tracking
+// Persisted in chrome.storage.session so MV3 service worker sleep never loses active iframe tracking.
+// Every map write and storage save is serialized after sessionReady so hydration is strictly the first writer.
 const activePlayerFrames = new Map(); // tabId -> frameId
 const tabVideoFrames = new Map();     // tabId -> Set<frameId>
 
-let sessionHydrated = false;
 const sessionReady = (async () => {
-  if (!chrome.storage || !chrome.storage.session) {
-    sessionHydrated = true;
-    return;
-  }
+  if (!chrome.storage || !chrome.storage.session) return;
   try {
     const res = await chrome.storage.session.get(['activePlayerFrames', 'tabVideoFrames']);
     if (res && res.activePlayerFrames && typeof res.activePlayerFrames === 'object') {
@@ -29,38 +26,66 @@ const sessionReady = (async () => {
       }
     }
   } catch (_) {}
-  sessionHydrated = true;
 })();
 
-function saveSessionState() {
+let sessionOpQueue = sessionReady;
+
+function enqueueSessionOp(fn) {
+  sessionOpQueue = sessionOpQueue.then(fn).catch(() => {});
+  return sessionOpQueue;
+}
+
+async function saveSessionState() {
   if (!chrome.storage || !chrome.storage.session) return;
   try {
     const activeObj = {};
     for (const [k, v] of activePlayerFrames.entries()) activeObj[String(k)] = v;
     const framesObj = {};
     for (const [k, set] of tabVideoFrames.entries()) framesObj[String(k)] = Array.from(set);
-    chrome.storage.session.set({
+    await chrome.storage.session.set({
       activePlayerFrames: activeObj,
       tabVideoFrames: framesObj
-    }).catch(() => {});
+    });
   } catch (_) {}
 }
 
-function recordVideoFrame(tabId, frameId) {
-  if (typeof tabId !== 'number' || typeof frameId !== 'number') return;
-  let set = tabVideoFrames.get(tabId);
-  if (!set) {
-    set = new Set();
-    tabVideoFrames.set(tabId, set);
-  }
-  set.add(frameId);
-  if (!activePlayerFrames.has(tabId)) {
-    activePlayerFrames.set(tabId, frameId);
-  }
-  saveSessionState();
+function recordVideoFrame(tabId, frameId, setAsPrimary) {
+  if (typeof tabId !== 'number' || typeof frameId !== 'number') return Promise.resolve();
+  return enqueueSessionOp(async () => {
+    let set = tabVideoFrames.get(tabId);
+    if (!set) {
+      set = new Set();
+      tabVideoFrames.set(tabId, set);
+    }
+    set.add(frameId);
+    if (setAsPrimary || !activePlayerFrames.has(tabId)) {
+      activePlayerFrames.set(tabId, frameId);
+    }
+    await saveSessionState();
+  });
 }
 
+// One-time migration from legacy lumascaleSettings key to anipureSettings
+function migrateLegacySettings() {
+  if (!chrome.storage || !chrome.storage.local) return;
+  try {
+    chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
+      if (chrome.runtime.lastError || !res) return;
+      if (!res.anipureSettings && res.lumascaleSettings) {
+        chrome.storage.local.set({ anipureSettings: res.lumascaleSettings }, () => {
+          chrome.storage.local.remove('lumascaleSettings');
+        });
+      } else if (res.anipureSettings && res.lumascaleSettings) {
+        chrome.storage.local.remove('lumascaleSettings');
+      }
+    });
+  } catch (_) {}
+}
+
+migrateLegacySettings();
+
 chrome.runtime.onInstalled.addListener((details) => {
+  migrateLegacySettings();
   if (details.reason === 'install') {
     chrome.tabs.create({
       url: chrome.runtime.getURL('src/pages/onboarding.html')
@@ -69,21 +94,25 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  activePlayerFrames.delete(tabId);
-  tabVideoFrames.delete(tabId);
-  saveSessionState();
+  enqueueSessionOp(async () => {
+    activePlayerFrames.delete(tabId);
+    tabVideoFrames.delete(tabId);
+    await saveSessionState();
+  });
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
-    activePlayerFrames.delete(tabId);
-    tabVideoFrames.delete(tabId);
-    saveSessionState();
+    enqueueSessionOp(async () => {
+      activePlayerFrames.delete(tabId);
+      tabVideoFrames.delete(tabId);
+      await saveSessionState();
+    });
   }
 });
 
 async function dispatchToPlayerFrame(tabId, actionType) {
-  if (!sessionHydrated) await sessionReady;
+  await sessionOpQueue;
   const ordered = [];
   const primary = activePlayerFrames.get(tabId);
   if (typeof primary === 'number') ordered.push(primary);
@@ -110,7 +139,7 @@ async function dispatchToPlayerFrame(tabId, actionType) {
 }
 
 async function queryTabTelemetry(tabId) {
-  if (!sessionHydrated) await sessionReady;
+  await sessionOpQueue;
   const candidateFrames = [];
   const primary = activePlayerFrames.get(tabId);
   if (typeof primary === 'number') candidateFrames.push(primary);
@@ -144,14 +173,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const frameId = typeof sender.frameId === 'number' ? sender.frameId : null;
 
   if (msg.type === 'PLAYER_INTERACTION' && tabId && frameId !== null) {
-    activePlayerFrames.set(tabId, frameId);
-    recordVideoFrame(tabId, frameId);
+    recordVideoFrame(tabId, frameId, true);
     sendResponse({ ok: true });
     return false;
   }
 
   if (msg.type === 'VIDEO_DETECTED' && tabId && frameId !== null) {
-    recordVideoFrame(tabId, frameId);
+    recordVideoFrame(tabId, frameId, false);
     sendResponse({ ok: true });
     return false;
   }

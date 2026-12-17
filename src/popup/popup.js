@@ -5,7 +5,9 @@
   const I18n = window.AniPureI18n || window.LumaScaleI18n;
   const hasChrome = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local;
 
-  let settings = Config.mergeSettings(null);
+  // Keep committed storage snapshot strictly separate from pending optimistic patches
+  let committedSettings = Config.mergeSettings(null);
+  let settings = committedSettings;
   let activeTab = null;
 
   const els = {
@@ -33,6 +35,7 @@
     optAntiFlash: document.getElementById('optAntiFlash'),
     optHud: document.getElementById('optHud'),
     optThrottle: document.getElementById('optThrottle'),
+    optAutoEnable: document.getElementById('optAutoEnable'),
     checkBlackFix: document.getElementById('checkBlackFix'),
     resetSlidersBtn: document.getElementById('resetSlidersBtn'),
     rangeCas: document.getElementById('rangeCas'),
@@ -68,8 +71,46 @@
   };
 
   let persistQueue = Promise.resolve();
+  const pendingPatches = [];
   let sliderDebounceTimer = null;
   let pendingSliderPatch = null;
+
+  function applyPatch(base, patch) {
+    if (!patch) return base;
+    return Config.mergeSettings({
+      ...base,
+      ...patch,
+      customParams: {
+        ...(base.customParams || {}),
+        ...(patch.customParams || {})
+      }
+    });
+  }
+
+  function mergePatchObjects(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    const merged = { ...a, ...b };
+    if (a.customParams || b.customParams) {
+      merged.customParams = {
+        ...(a.customParams || {}),
+        ...(b.customParams || {})
+      };
+    }
+    return merged;
+  }
+
+  function recomputeOptimisticSettings() {
+    let acc = committedSettings;
+    for (let i = 0; i < pendingPatches.length; i++) {
+      acc = applyPatch(acc, pendingPatches[i]);
+    }
+    if (pendingSliderPatch) {
+      acc = applyPatch(acc, pendingSliderPatch);
+    }
+    settings = acc;
+    return settings;
+  }
 
   function setSliderTrackFill(input) {
     if (!input) return;
@@ -80,46 +121,54 @@
     input.style.setProperty('--pct', pct.toFixed(1) + '%');
   }
 
-  function flushPersist(patch) {
+  function enqueueCommit(patch) {
+    pendingPatches.push(patch);
+    recomputeOptimisticSettings();
+
     if (hasChrome) {
       persistQueue = persistQueue.then(() => new Promise((resolve) => {
         chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
-          const stored = (res && (res.anipureSettings || res.lumascaleSettings)) || {};
-          const next = Config.mergeSettings({
-            ...stored,
-            ...patch,
-            customParams: {
-              ...(stored.customParams || {}),
-              ...(patch.customParams || {})
-            }
-          });
-          settings = next;
-          chrome.storage.local.set({
-            anipureSettings: next,
-            lumascaleSettings: next
-          }, () => {
+          const stored = (res && (res.anipureSettings || res.lumascaleSettings)) || committedSettings;
+          const next = applyPatch(stored, patch);
+          chrome.storage.local.set({ anipureSettings: next }, () => {
+            committedSettings = next;
+            const idx = pendingPatches.indexOf(patch);
+            if (idx !== -1) pendingPatches.splice(idx, 1);
+            recomputeOptimisticSettings();
             chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings: next }).catch(() => {});
             resolve();
           });
         });
-      })).catch(() => {});
+      })).catch(() => {
+        const idx = pendingPatches.indexOf(patch);
+        if (idx !== -1) pendingPatches.splice(idx, 1);
+        recomputeOptimisticSettings();
+      });
     } else {
       let stored = {};
       try {
         stored = JSON.parse(localStorage.getItem('anipureSettings') || '{}');
       } catch (_) {}
-      settings = Config.mergeSettings({
-        ...stored,
-        ...patch,
-        customParams: {
-          ...(stored.customParams || {}),
-          ...(patch.customParams || {})
-        }
-      });
+      const next = applyPatch(stored, patch);
+      committedSettings = next;
+      const idx = pendingPatches.indexOf(patch);
+      if (idx !== -1) pendingPatches.splice(idx, 1);
+      recomputeOptimisticSettings();
       try {
-        localStorage.setItem('anipureSettings', JSON.stringify(settings));
-        localStorage.setItem('lumascaleSettings', JSON.stringify(settings));
+        localStorage.setItem('anipureSettings', JSON.stringify(next));
       } catch (_) {}
+    }
+  }
+
+  function flushPendingSliderNow() {
+    if (sliderDebounceTimer) {
+      clearTimeout(sliderDebounceTimer);
+      sliderDebounceTimer = null;
+    }
+    if (pendingSliderPatch) {
+      const toCommit = pendingSliderPatch;
+      pendingSliderPatch = null;
+      enqueueCommit(toCommit);
     }
   }
 
@@ -127,56 +176,23 @@
     if (sliderDebounceTimer) {
       clearTimeout(sliderDebounceTimer);
       sliderDebounceTimer = null;
-      if (pendingSliderPatch) {
-        patch = {
-          ...pendingSliderPatch,
-          ...patch,
-          customParams: {
-            ...(pendingSliderPatch.customParams || {}),
-            ...(patch.customParams || {})
-          }
-        };
-        pendingSliderPatch = null;
-      }
     }
-    settings = Config.mergeSettings({
-      ...settings,
-      ...patch,
-      customParams: {
-        ...(settings.customParams || {}),
-        ...(patch.customParams || {})
-      }
-    });
+    if (pendingSliderPatch) {
+      patch = mergePatchObjects(pendingSliderPatch, patch);
+      pendingSliderPatch = null;
+    }
+    enqueueCommit(patch);
     renderUI();
-    flushPersist(patch);
   }
 
   function persistSliderDebounced(patch) {
-    settings = Config.mergeSettings({
-      ...settings,
-      ...patch,
-      customParams: {
-        ...(settings.customParams || {}),
-        ...(patch.customParams || {})
-      }
-    });
-    pendingSliderPatch = pendingSliderPatch
-      ? {
-          ...pendingSliderPatch,
-          ...patch,
-          customParams: {
-            ...(pendingSliderPatch.customParams || {}),
-            ...(patch.customParams || {})
-          }
-        }
-      : patch;
+    pendingSliderPatch = mergePatchObjects(pendingSliderPatch, patch);
+    recomputeOptimisticSettings();
     renderUI();
     if (sliderDebounceTimer) clearTimeout(sliderDebounceTimer);
     sliderDebounceTimer = setTimeout(() => {
       sliderDebounceTimer = null;
-      const toFlush = pendingSliderPatch;
-      pendingSliderPatch = null;
-      if (toFlush) flushPersist(toFlush);
+      flushPendingSliderNow();
     }, 100);
   }
 
@@ -274,6 +290,9 @@
     }
     if (els.optSplitScreen) {
       els.optSplitScreen.checked = Boolean(settings.splitScreen);
+    }
+    if (els.optAutoEnable) {
+      els.optAutoEnable.checked = Boolean(settings.autoEnable);
     }
     els.optAntiFlash.checked = settings.antiFlash;
     els.optHud.checked = settings.showHud;
@@ -540,19 +559,30 @@
     if (els.optSplitScreen) {
       els.optSplitScreen.addEventListener('change', () => persist({ splitScreen: els.optSplitScreen.checked }));
     }
+    if (els.optAutoEnable) {
+      els.optAutoEnable.addEventListener('change', () => persist({ autoEnable: els.optAutoEnable.checked }));
+    }
     els.optAntiFlash.addEventListener('change', () => persist({ antiFlash: els.optAntiFlash.checked }));
     els.optHud.addEventListener('change', () => persist({ showHud: els.optHud.checked }));
     els.optThrottle.addEventListener('change', () => persist({ autoThrottle: els.optThrottle.checked }));
 
+    const buildSliderPatch = (el, key, scale) => {
+      const base = settings.mode === 'custom'
+        ? settings.customParams
+        : ((Config.ENHANCEMENT_MODES[settings.mode] || {}).params || settings.customParams);
+      return {
+        mode: 'custom',
+        customParams: { ...base, [key]: Number(el.value) / scale }
+      };
+    };
+
     const bindSlider = (el, key, scale) => {
       el.addEventListener('input', () => {
-        const base = settings.mode === 'custom'
-          ? settings.customParams
-          : ((Config.ENHANCEMENT_MODES[settings.mode] || {}).params || settings.customParams);
-        persistSliderDebounced({
-          mode: 'custom',
-          customParams: { ...base, [key]: Number(el.value) / scale }
-        });
+        persistSliderDebounced(buildSliderPatch(el, key, scale));
+      });
+      // Immediate commit on pointer/keyboard release so closing popup never drops the value
+      el.addEventListener('change', () => {
+        persist(buildSliderPatch(el, key, scale));
       });
     };
 
@@ -565,7 +595,16 @@
       els.rangeVignette.addEventListener('input', () => {
         persistSliderDebounced({ vignette: Number(els.rangeVignette.value) / 100 });
       });
+      els.rangeVignette.addEventListener('change', () => {
+        persist({ vignette: Number(els.rangeVignette.value) / 100 });
+      });
     }
+
+    // Flush any pending debounced slider change if popup is about to close
+    window.addEventListener('pagehide', flushPendingSliderNow);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushPendingSliderNow();
+    });
 
     els.checkBlackFix.addEventListener('change', () => {
       const base = settings.mode === 'custom'
@@ -805,7 +844,8 @@
     if (hasChrome) {
       chrome.storage.local.get(['anipureSettings', 'lumascaleSettings'], (res) => {
         const s = res ? (res.anipureSettings || res.lumascaleSettings) : null;
-        settings = Config.mergeSettings(s);
+        committedSettings = Config.mergeSettings(s);
+        recomputeOptimisticSettings();
         renderUI();
       });
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -818,7 +858,8 @@
       try {
         const raw = localStorage.getItem('anipureSettings') || localStorage.getItem('lumascaleSettings');
         const saved = JSON.parse(raw || 'null');
-        settings = Config.mergeSettings(saved);
+        committedSettings = Config.mergeSettings(saved);
+        recomputeOptimisticSettings();
       } catch (_) {}
       renderUI();
     }

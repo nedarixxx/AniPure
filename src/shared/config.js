@@ -13,7 +13,7 @@
 
   const APP_META = {
     name: 'AniPure',
-    version: '0.4.0'
+    version: '0.5.0'
   };
 
   const PERFORMANCE_TIERS = {
@@ -75,7 +75,6 @@
       params: {
         casStrength: 0.36,
         lineEnhance: 0.20,
-        lineThinning: 0.0,
         debandStrength: 0.12,
         deringStrength: 0.72,
         blackLevelFix: true,
@@ -97,7 +96,6 @@
       params: {
         casStrength: 0.32,
         lineEnhance: 0.22,
-        lineThinning: 0.0,
         debandStrength: 0.15,
         deringStrength: 0.74,
         blackLevelFix: true,
@@ -119,7 +117,6 @@
       params: {
         casStrength: 0.44,
         lineEnhance: 0.30,
-        lineThinning: 0.0,
         debandStrength: 0.10,
         deringStrength: 0.76,
         blackLevelFix: true,
@@ -141,7 +138,6 @@
       params: {
         casStrength: 0.26,
         lineEnhance: 0.15,
-        lineThinning: 0.0,
         debandStrength: 0.25,
         deringStrength: 0.80,
         blackLevelFix: true,
@@ -163,7 +159,6 @@
       params: {
         casStrength: 0.34,
         lineEnhance: 0.20,
-        lineThinning: 0.0,
         debandStrength: 0.15,
         deringStrength: 0.72,
         blackLevelFix: true,
@@ -185,7 +180,6 @@
       params: {
         casStrength: 0.76,
         lineEnhance: 0.55,
-        lineThinning: 0.0,
         debandStrength: 0.25,
         deringStrength: 0.65,
         blackLevelFix: true,
@@ -282,12 +276,12 @@
     splitPosition: 0.5,
     showPlayerButton: true,
     showHud: false,
+    autoEnable: false,
     whitelistEnabled: false,
     whitelist: [],
     customParams: {
       casStrength: 0.36,
       lineEnhance: 0.20,
-      lineThinning: 0.0,
       debandStrength: 0.12,
       deringStrength: 0.72,
       blackLevelFix: true,
@@ -318,6 +312,7 @@
       merged.hotkeyScreenshot = 'Alt+S';
     }
     merged.skipOpEnabled = typeof merged.skipOpEnabled === 'boolean' ? merged.skipOpEnabled : true;
+    merged.autoEnable = Boolean(merged.autoEnable);
     merged.skipDuration = typeof merged.skipDuration === 'number' ? clamp(Math.round(merged.skipDuration), 10, 180) : 85;
     if (typeof merged.hotkeySkip !== 'string' || !merged.hotkeySkip.trim()) {
       merged.hotkeySkip = 'Alt+X';
@@ -352,7 +347,6 @@
       useCnn: cnnModels.length > 0,
       casStrength: clamp(baseParams.casStrength || 0, 0, 1),
       lineEnhance: clamp(baseParams.lineEnhance || 0, 0, 1),
-      lineThinning: clamp(baseParams.lineThinning || 0, 0, 0.85),
       debandStrength: clamp(baseParams.debandStrength || 0, 0, 1),
       deringStrength: clamp(baseParams.deringStrength || 0.72, 0, 1),
       blackLevelFix: Boolean(baseParams.blackLevelFix),
@@ -408,7 +402,7 @@
   function extractWhitelistEntry(rawUrl, type) {
     try {
       const u = new URL(rawUrl);
-      if (type === 'page') return { type: 'page', value: u.origin + u.pathname };
+      if (type === 'page') return { type: 'page', value: u.origin + u.pathname + u.search };
       if (type === 'domain') return { type: 'domain', value: u.hostname };
       if (type === 'path') {
         const parts = u.pathname.split('/').filter(Boolean);
@@ -436,12 +430,15 @@
     return candidates.some(candidate => {
       try {
         const u = new URL(candidate);
-        const pageStr = u.origin + u.pathname;
+        const pageNoQuery = u.origin + u.pathname;
+        const pageFull = pageNoQuery + u.search;
         return whitelist.some(item => {
           if (!item || !item.value) return false;
           if (item.type === 'domain') return u.hostname === item.value || u.hostname.endsWith('.' + item.value);
-          if (item.type === 'page') return pageStr === item.value;
-          if (item.type === 'path') return pageStr.startsWith(item.value);
+          if (item.type === 'page') {
+            return item.value.includes('?') ? pageFull === item.value : pageNoQuery === item.value;
+          }
+          if (item.type === 'path') return pageNoQuery.startsWith(item.value);
           return false;
         });
       } catch (_) {
@@ -508,10 +505,12 @@
 
   const TIER_ORDER = ['fast', 'balanced', 'quality', 'ultra'];
 
-  function evaluateAutoThrottle(avgFrameMs, currentTier, targetFps) {
+  function evaluateAutoThrottle(avgFrameMs, currentTier, targetFps, outputFps, sourceFps) {
     const budget = targetFps >= 48 ? 15 : 36;
     const idx = TIER_ORDER.indexOf(currentTier);
-    if (avgFrameMs > budget && idx > 0) {
+    const expectedFps = targetFps >= 48 ? targetFps : Math.min(30, sourceFps || 0);
+    const fpsDegraded = typeof outputFps === 'number' && outputFps > 0 && expectedFps >= 18 && outputFps < expectedFps * 0.72;
+    if ((avgFrameMs > budget || fpsDegraded) && idx > 0) {
       return {
         shouldDowngrade: true,
         nextTier: TIER_ORDER[idx - 1],

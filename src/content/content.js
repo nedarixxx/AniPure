@@ -9,7 +9,9 @@
 
   let currentSettings = Config.mergeSettings(null);
   const attachedVideos = new Map(); // video -> controller
-  const knownShadowHosts = new Set(); // Elements confirmed to host open shadowRoots
+  const pendingVideos = new WeakSet(); // videos already awaiting loadedmetadata
+  const failedVideos = new WeakSet();  // videos that threw during initialization
+  const knownShadowHosts = new Set();  // Elements confirmed to host open shadowRoots
   let topTabUrl = '';
   let lastInteractedCtrl = null;
   let lastSkipTimestamp = 0;
@@ -66,21 +68,24 @@
   }
 
   function collectShadowHostsFromSubtree(node) {
-    if (!node || node.nodeType !== 1) return;
-    if (node.shadowRoot) {
+    if (!node || node.nodeType !== 1) return false;
+    let foundNew = false;
+    if (node.shadowRoot && !knownShadowHosts.has(node)) {
       knownShadowHosts.add(node);
+      foundNew = true;
     }
-    // Only inspect custom elements (tag contains '-') or explicit shadow hosts without querySelectorAll('*')
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
     let cur = walker.nextNode();
     let visited = 0;
     while (cur && visited < 4000) {
       visited++;
-      if (cur.shadowRoot) {
+      if (cur.shadowRoot && !knownShadowHosts.has(cur)) {
         knownShadowHosts.add(cur);
+        foundNew = true;
       }
       cur = walker.nextNode();
     }
+    return foundNew;
   }
 
   function findAllVideos(rootNode, result) {
@@ -136,6 +141,7 @@
       this.lastTelemetry = null;
       this.active = false;
       this.playerActive = false;
+      this.userToggled = false;
       this.corsWarned = false;
       this.drmWarned = false;
       this.drmProtected = Boolean(video && video.mediaKeys);
@@ -168,23 +174,28 @@
 
       if (!this.host) return;
 
-      const hostStyle = window.getComputedStyle(this.host);
-      if (hostStyle.position === 'static') {
-        this.host.style.position = 'relative';
-      }
-      this.host.classList.add('anipure-host', 'lumascale-host');
-
-      if (this.overlayRoot && this.overlayRoot !== this.host) {
-        const rootStyle = window.getComputedStyle(this.overlayRoot);
-        if (rootStyle.position === 'static') {
-          this.overlayRoot.style.position = 'relative';
+      try {
+        const hostStyle = window.getComputedStyle(this.host);
+        if (hostStyle.position === 'static') {
+          this.host.style.position = 'relative';
         }
-      }
+        this.host.classList.add('anipure-host', 'lumascale-host');
 
-      this._createElements();
-      this._bindEvents();
-      this.applySettings(currentSettings);
-      notifyVideoDetected();
+        if (this.overlayRoot && this.overlayRoot !== this.host) {
+          const rootStyle = window.getComputedStyle(this.overlayRoot);
+          if (rootStyle.position === 'static') {
+            this.overlayRoot.style.position = 'relative';
+          }
+        }
+
+        this._createElements();
+        this._bindEvents();
+        this.applySettings(currentSettings);
+        notifyVideoDetected();
+      } catch (err) {
+        this.destroy();
+        throw err;
+      }
     }
 
     _onVideo(eventName, handler, opts) {
@@ -338,6 +349,7 @@
           this._showToast(I18n ? I18n.t('toastDrm', lang) : 'AniPure: поток защищён DRM (Widevine)');
           return;
         }
+        this.userToggled = true;
         this.playerActive = !this.playerActive;
         this._updatePlayerState();
         if (this.controlsEl) this.controlsEl.classList.add('ls-visible');
@@ -961,19 +973,25 @@
       const sh = this.video.videoHeight || vRect.height;
       const vAspect = sw / sh;
       const boxAspect = vRect.width / vRect.height;
+      const objectFit = (window.getComputedStyle(this.video).objectFit || 'contain').toLowerCase();
 
       let drawW = vRect.width;
       let drawH = vRect.height;
       let offsetX = vRect.left - hRect.left;
       let offsetY = vRect.top - hRect.top;
 
-      if (Math.abs(vAspect - boxAspect) > 0.01) {
-        if (vAspect > boxAspect) {
-          drawH = vRect.width / vAspect;
-          offsetY += (vRect.height - drawH) * 0.5;
-        } else {
-          drawW = vRect.height * vAspect;
-          offsetX += (vRect.width - drawW) * 0.5;
+      if (objectFit === 'fill' || objectFit === 'cover') {
+        this.canvas.style.objectFit = objectFit;
+      } else {
+        this.canvas.style.objectFit = 'fill';
+        if (Math.abs(vAspect - boxAspect) > 0.01) {
+          if (vAspect > boxAspect) {
+            drawH = vRect.width / vAspect;
+            offsetY += (vRect.height - drawH) * 0.5;
+          } else {
+            drawW = vRect.height * vAspect;
+            offsetX += (vRect.width - drawW) * 0.5;
+          }
         }
       }
 
@@ -981,6 +999,7 @@
       this.canvas.style.top = offsetY + 'px';
       this.canvas.style.width = drawW + 'px';
       this.canvas.style.height = drawH + 'px';
+      this._updateSplitLeftLabel();
 
       // Preserve subtitle layers (e.g. Crunchyroll Vilos libassjs-canvas / JW captions)
       if (this.adapter && this.adapter.keepBelowSubtitles && this.overlayRoot && this.overlayRoot.querySelector) {
@@ -1046,10 +1065,28 @@
       this._updatePlayerState();
     }
 
+    _updateSplitLeftLabel() {
+      if (!this.splitLeftLabel) return;
+      const lang = I18n ? I18n.resolveLanguage(currentSettings.language) : 'ru';
+      const vh = this.video && this.video.videoHeight ? Math.round(this.video.videoHeight) : 0;
+      if (vh > 0) {
+        this.splitLeftLabel.textContent = I18n
+          ? I18n.t('origLabelDynamic', lang, { h: vh })
+          : (lang === 'ru' ? `Оригинал ${vh}p` : `Original ${vh}p`);
+      } else {
+        this.splitLeftLabel.textContent = I18n
+          ? I18n.t('origLabelPlain', lang)
+          : (lang === 'ru' ? 'Оригинал' : 'Original');
+      }
+    }
+
     _updatePlayerState() {
       const allowed = isAllowedOnThisPage(currentSettings);
       if (this.video && this.video.mediaKeys) {
         this.drmProtected = true;
+      }
+      if (currentSettings.autoEnable && !this.userToggled && currentSettings.enabled && allowed && !this.drmProtected) {
+        this.playerActive = true;
       }
       const shouldRun = Boolean(this.playerActive && currentSettings.enabled && allowed && !this.drmProtected);
       this.active = shouldRun;
@@ -1095,7 +1132,7 @@
       this.splitRightLabel.classList.toggle('ls-hidden', !splitAllowed);
       this.hudEl.classList.toggle('ls-hidden', !(shouldRun && currentSettings.showHud));
 
-      this.splitLeftLabel.textContent = I18n ? I18n.t('origLabel', lang) : 'Оригинал 720p';
+      this._updateSplitLeftLabel();
       const modeObj = Config.ENHANCEMENT_MODES[currentSettings.mode];
       this.splitRightLabel.textContent = modeObj ? modeObj.label : 'AniPure';
 
@@ -1332,18 +1369,24 @@
   function scanAndAttach() {
     const videos = findAllVideos(document);
     videos.forEach(v => {
-      if (!attachedVideos.has(v)) {
+      if (!attachedVideos.has(v) && !failedVideos.has(v)) {
         const rect = v.getBoundingClientRect();
         if (rect.width >= 120 || v.videoWidth >= 120 || v.readyState >= 1) {
           try {
             attachedVideos.set(v, new VideoEnhancerController(v));
-          } catch (_) {}
-        } else {
+          } catch (_) {
+            failedVideos.add(v);
+          }
+        } else if (!pendingVideos.has(v)) {
+          pendingVideos.add(v);
           v.addEventListener('loadedmetadata', () => {
-            if (!attachedVideos.has(v)) {
+            pendingVideos.delete(v);
+            if (!attachedVideos.has(v) && !failedVideos.has(v)) {
               try {
                 attachedVideos.set(v, new VideoEnhancerController(v));
-              } catch (_) {}
+              } catch (_) {
+                failedVideos.add(v);
+              }
             }
           }, { once: true });
         }
@@ -1381,10 +1424,7 @@
     if (!isExtensionContextValid()) return;
     try {
       if (chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({
-          anipureSettings: updated,
-          lumascaleSettings: updated
-        });
+        chrome.storage.local.set({ anipureSettings: updated });
       }
       chrome.runtime.sendMessage({ type: 'BROADCAST_SETTINGS', settings: updated }).catch(() => {});
     } catch (_) {}
@@ -1713,11 +1753,7 @@
           if (n.tagName === 'VIDEO' || (n.querySelector && n.querySelector('video'))) {
             hasRelevantChange = true;
           }
-          if (n.shadowRoot) {
-            knownShadowHosts.add(n);
-            hasRelevantChange = true;
-          } else if (n.tagName && n.tagName.includes('-')) {
-            collectShadowHostsFromSubtree(n);
+          if (collectShadowHostsFromSubtree(n)) {
             hasRelevantChange = true;
           }
         }
